@@ -141,38 +141,6 @@ def get_current_user(request: Request, db: Session = Depends(get_db)):
         raise HTTPException(status_code=401, detail="User not found")
     return user
 
-# 种子数据初始化
-@app.on_event("startup")
-async def startup_event():
-    db = SessionLocal()
-    # 创建默认管理员
-    admin = db.query(User).filter(User.username == "admin").first()
-    if not admin:
-        admin = User(
-            username="admin",
-            hashed_password=get_password_hash("admin123"),
-            role="admin"
-        )
-        db.add(admin)
-        db.commit()
-    
-    # 创建默认 AI 员工
-    agents = [
-        {"name": "产品经理", "role": "product_manager", "capability_profile": "需求分析,产品设计,用户调研"},
-        {"name": "架构师", "role": "architect", "capability_profile": "系统设计,技术选型,架构设计"},
-        {"name": "开发工程师", "role": "developer", "capability_profile": "代码编写,功能实现,bug修复"},
-        {"name": "测试工程师", "role": "tester", "capability_profile": "测试用例,质量保障,问题追踪"}
-    ]
-    
-    for agent_data in agents:
-        agent = db.query(Agent).filter(Agent.role == agent_data["role"]).first()
-        if not agent:
-            agent = Agent(**agent_data)
-            db.add(agent)
-    
-    db.commit()
-    db.close()
-
 # 页面路由
 @app.get("/", response_class=HTMLResponse)
 async def home(request: Request):
@@ -655,10 +623,10 @@ def startup_event():
         
         # 创建默认 AI 员工
         agents = [
-            {"name": "产品经理", "role": "product_manager", "capabilities": "需求分析、用户调研、PRD撰写"},
-            {"name": "架构师", "role": "architect", "capabilities": "系统设计、技术选型、架构评审"},
-            {"name": "开发工程师", "role": "developer", "capabilities": "代码实现、单元测试、Bug修复"},
-            {"name": "测试工程师", "role": "tester", "capabilities": "测试用例、集成测试、质量报告"}
+            {"name": "产品经理", "role": "product_manager", "capability_profile": "需求分析、用户调研、PRD撰写"},
+            {"name": "架构师", "role": "architect", "capability_profile": "系统设计、技术选型、架构评审"},
+            {"name": "开发工程师", "role": "developer", "capability_profile": "代码实现、单元测试、Bug修复"},
+            {"name": "测试工程师", "role": "tester", "capability_profile": "测试用例、集成测试、质量报告"}
         ]
         
         for agent_data in agents:
