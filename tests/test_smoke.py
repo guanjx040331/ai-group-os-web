@@ -53,6 +53,9 @@ def main():
     check("未登录访问 /tasks 跳登录", r.status_code == 303 and "/login" in r.headers.get("location", ""), r.status_code)
     r = anon.get("/healthz")
     check("健康检查 200 且 ok=true", r.status_code == 200 and r.json().get("ok") is True)
+    hz = r.json()
+    check("healthz 报 persistent 字段（布尔）", isinstance(hz.get("persistent"), bool), hz.get("persistent"))
+    check("数据库目录可创建、无报错", hz.get("db_dir_error") == "", hz.get("db_dir_error"))
     r = anon.get("/no-such-page")
     check("404 返回 HTML 页而非裸 JSON", r.status_code == 404 and "404" in r.text)
 

@@ -72,6 +72,53 @@ def _sqlite_path() -> Optional[str]:
 
 SQLITE_PATH = _sqlite_path()
 
+
+def _ensure_sqlite_dir() -> str:
+    """库文件父目录不存在就先建。
+
+    坑：变量改到 sqlite:////app/data/xxx.db 但卷还没挂上时，父目录不存在，
+    SQLAlchemy 会在第一句 SQL 上抛 "unable to open database file"，整站 502。
+    这里主动建目录，让"先改变量、后挂盘"的顺序也不会把站点搞挂。
+    """
+    if not (IS_SQLITE and SQLITE_PATH):
+        return ""
+    path = os.path.abspath(SQLITE_PATH)
+    parent = os.path.dirname(path) or "."
+    try:
+        os.makedirs(parent, exist_ok=True)
+        return ""
+    except OSError as e:
+        return f"无法创建数据库目录 {parent}：{e}"
+
+
+SQLITE_DIR_ERROR = _ensure_sqlite_dir()
+
+
+def _is_on_volume(path: str) -> bool:
+    """库文件是否落在挂载卷上（Railway 的 Volume 会出现在 /proc/self/mountinfo）。
+
+    比"路径是不是 /data 开头"可靠：挂到 /data 还是 /app/data 都能认出来，
+    没挂卷时也不会骗自己说持久化生效了。
+    """
+    real = os.path.realpath(path or "")
+    try:
+        with open("/proc/self/mountinfo", "r") as f:
+            for line in f:
+                fields = line.split()
+                if len(fields) < 5:
+                    continue
+                mount = fields[4]
+                if not mount or mount == "/":
+                    continue
+                mount = mount.rstrip("/") or "/"
+                if mount != "/" and (real == mount or real.startswith(mount + "/")):
+                    return True
+    except OSError:
+        pass
+    # 没有 mountinfo（非 Linux 环境）时退回旧的路径判断
+    return real.startswith("/data/")
+
+
 engine = create_engine(DATABASE_URL, connect_args=_connect_args, pool_pre_ping=True)
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 Base = declarative_base()
@@ -580,8 +627,15 @@ def init_db():
             print("⚠️  建议在平台上设置环境变量 JWT_SECRET（随机 32 位以上），否则每次重新部署都会让登录态失效。")
         if DEFAULT_PW_USERS:
             print("⚠️  仍有账号在使用默认口令，登录后请到「修改密码」立即更换。")
-        if IS_SQLITE and SQLITE_PATH and not os.path.abspath(SQLITE_PATH).startswith(("/data", "/home", "/var")):
-            print("⚠️  SQLite 文件不在持久盘路径下：容器重新部署会丢数据。请挂 Volume 并设 DATABASE_URL=sqlite:////data/ai_group_os.db")
+        if IS_SQLITE and SQLITE_PATH:
+            if _is_on_volume(os.path.dirname(os.path.abspath(SQLITE_PATH))):
+                print("✅ 库文件在挂载卷上，重新部署不丢数据")
+            else:
+                print("⚠️  SQLite 文件不在挂载卷上：容器重新部署会丢数据。"
+                      "两步都要做——(1) Volume 挂载路径与 DATABASE_URL 的目录一致；"
+                      "(2) DATABASE_URL=sqlite:////<挂载路径>/ai_group_os.db（四个斜杠）")
+        if SQLITE_DIR_ERROR:
+            print(f"❌ {SQLITE_DIR_ERROR}")
     finally:
         db.close()
 
@@ -656,7 +710,8 @@ async def healthz(db: Session = Depends(get_db)):
         "time": datetime.utcnow().isoformat(),
         "db": "sqlite" if IS_SQLITE else "external",
         "db_path": db_path or ("memory" if IS_SQLITE else "(external)"),
-        "persistent": bool(db_path and db_path.startswith("/data")),
+        "persistent": bool(db_path) and _is_on_volume(os.path.dirname(db_path)),
+        "db_dir_error": SQLITE_DIR_ERROR,
         "secret_source": "env" if SECRET_SOURCE == "env" else "generated",
         "users": db.query(User).count(),
         "tasks": db.query(Task).count(),
