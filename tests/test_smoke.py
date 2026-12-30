@@ -108,15 +108,16 @@ def main():
     [t.start() for t in threads]
     [t.join() for t in threads]
     created = [x.json().get("created", 0) for x in results if x.status_code == 200]
-    check("8 并发派发只有一次真正创建", sorted(created) == [0, 0, 0, 0, 0, 0, 0, 4], created)
-    body = [x.json() for x in results if x.status_code == 200 and x.json().get("created") == 4][0]
+    check("8 并发派发只有一次真正创建", sorted(created) == [0, 0, 0, 0, 0, 0, 0, 5], created)
+    body = [x.json() for x in results if x.status_code == 200 and x.json().get("created") == 5][0]
     check("派发响应带 auto_run 字段", "auto_run" in body, body)
     if body.get("auto_run") is False:
         check("未配密钥时给出明确提示而非静默", "未配置密钥" in (body.get("warning") or ""), body.get("warning"))
 
     r = admin.get(task_url)
-    check("详情页出现 4 个流水线标题",
-          all(t in r.text for t in ["需求分析", "方案设计", "执行处理", "检查总结"]))
+    check("详情页出现 5 个流水线标题",
+          all(t in r.text for t in ["需求分析", "方案设计", "执行处理", "检查总结", "财务审核"]))
+    check("财务步骤带 💰 徽标", "💰 财务" in r.text)
 
     # ---------- 顺序 + 结果 + 失败 + 重试 ----------
     print("[5] 子任务顺序 / 产出落库 / 失败留痕 / 重试")
@@ -127,7 +128,7 @@ def main():
         return [int(x) for x in re.findall(r'data-subtask-id="(\d+)"', r.text)]
 
     ids = subtask_ids()
-    check("拿到 4 个子任务 id", len(set(ids)) == 4, ids)
+    check("拿到 5 个子任务 id", len(set(ids)) == 5, ids)
     first, second = ids[0], ids[1]
 
     r = admin.post(f"/subtasks/{second}/start")
@@ -168,8 +169,15 @@ def main():
     check("第 4 步开始", r.status_code == 200)
     admin.post(f"/subtasks/{ids[3]}/complete", data={"result": "全部用例通过，无 500"})
 
+    # 第 5 步：财务审核（v3.3 新增）
+    r = admin.post(f"/subtasks/{ids[4]}/start")
+    check("第 5 步（财务审核）开始", r.status_code == 200)
+    admin.post(f"/subtasks/{ids[4]}/complete",
+               data={"result": "成本 3 人日、预算未超支、投产比 1.8、无财务风险"})
+
     r = admin.get(task_url)
-    check("4 步全完成后任务自动「已完成」", "已完成" in r.text)
+    check("5 步全完成后任务自动「已完成」", "已完成" in r.text)
+    check("财务产出进入任务汇总", "投产比" in r.text)
     check("任务级产出汇总已生成", "任务最终产出" in r.text)
     check("汇总里包含四步标题",
           "需求清单：登录态" in r.text and "方案：沿用 SQLite" in r.text and "全部用例通过" in r.text)
@@ -208,7 +216,7 @@ def main():
     rid_sub = int(re.findall(r'data-subtask-id="(\d+)"', r.text)[0])
     admin.post(f"/subtasks/{rid_sub}/start")
     r = admin.post(f"/tasks/{rid}/reset")
-    check("重置成功并清空子任务", r.status_code == 200 and r.json().get("removed") == 4, r.json())
+    check("重置成功并清空子任务", r.status_code == 200 and r.json().get("removed") == 5, r.json())
     r = admin.get(f"/tasks/{rid}")
     check("重置后回到待处理", "分发给 AI 执行" in r.text)
 

@@ -38,6 +38,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--base-url", default="http://127.0.0.1:8110")
     ap.add_argument("--admin-pw", default="admin123")
+    ap.add_argument("--mock-url", default="", help="假端点地址（给出则实测并发上限）")
     ap.add_argument("--expect", default="MOCK 产出",
                     help="子任务产出里应包含的标记（真实密钥实例可留空）")
     args = ap.parse_args()
@@ -66,7 +67,7 @@ def main():
     check("建任务", r.status_code == 303 and tid > 0, r.status_code)
     r = c.post(f"/tasks/{tid}/dispatch")
     d = r.json() if r.status_code == 200 else {}
-    check("派发立即返回（非阻塞）", r.status_code == 200 and d.get("created") == 4, d)
+    check("派发立即返回（非阻塞）", r.status_code == 200 and d.get("created") == 5, d)
     check("自动执行已启动", d.get("auto_run") is True, d)
 
     done, html = False, ""
@@ -79,10 +80,11 @@ def main():
     check("流水线跑完（≤60s）", done, "最后状态未见完成")
 
     subs = re.findall(r'data-subtask-id="(\d+)"', html)
-    check("4 个子任务都在", len(set(subs)) == 4, subs)
+    check("5 个子任务都在", len(set(subs)) == 5, subs)
     if args.expect:
-        check(f"产出含 {args.expect} ≥4 处", html.count(args.expect) >= 4, html.count(args.expect))
-    check("任务级结果已汇总（4 段）", "任务最终产出" in html and html.count("【") >= 4 and "检查总结】" in html,
+        check(f"产出含 {args.expect} ≥5 处", html.count(args.expect) >= 5, html.count(args.expect))
+    check("任务级结果已汇总（5 段，含财务）", "任务最终产出" in html and html.count("【") >= 5
+          and "检查总结】" in html and "财务审核】" in html,
           html.count("【"))
     check("任务状态变为已完成", "✅ 任务已完成" in html or "全部子任务已完成" in html)
     check("耗时已显示", "耗时" in html)
@@ -93,6 +95,30 @@ def main():
     check("有 AI 产出记录", "AI 产出" in msg)
     r = c.post(f"/tasks/{tid}/delete")
     check("清理验收任务", r.status_code == 303)
+
+    if args.mock_url:
+        print("[D] 并发上限实测（3 个任务同时派发）")
+        import json as _json
+        stats0 = _json.loads(httpx.get(args.mock_url.rstrip("/") + "/stats", timeout=10).text)
+        tids = []
+        for i in range(3):
+            r = c.post("/tasks/create", data={"title": f"并发验收 {stamp}-{i}",
+                                             "description": "并发上限实测", "priority": "1"})
+            tids.append(int(re.search(r"/tasks/(\d+)", r.headers.get("location", "")).group(1)))
+        auto = [c.post(f"/tasks/{t}/dispatch").json().get("auto_run") for t in tids]
+        check("3 个任务都被接受（不拒绝、不丢）", all(auto), auto)
+        done = 0
+        for _ in range(120):
+            time.sleep(1)
+            done = sum(1 for t in tids if "任务最终产出" in c.get(f"/tasks/{t}").text)
+            if done == 3:
+                break
+        check("3 个任务排队后全部跑完", done == 3, done)
+        stats = _json.loads(httpx.get(args.mock_url.rstrip("/") + "/stats", timeout=10).text)
+        check("调用次数增加 15（3×5）", stats["calls"] - stats0["calls"] == 15, stats["calls"] - stats0["calls"])
+        check("同时调用数始终 ≤ 2（上限生效）", stats["max_seen"] <= 2, stats["max_seen"])
+        for t in tids:
+            c.post(f"/tasks/{t}/delete")
 
     print("\n" + "=" * 46)
     print(f"通过 {len(PASS)} 项，失败 {len(FAIL)} 项")

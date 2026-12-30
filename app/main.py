@@ -16,6 +16,7 @@ from datetime import datetime, timedelta
 from typing import Optional
 from html import escape as esc
 from contextlib import asynccontextmanager
+import asyncio
 import os
 import secrets
 import sys
@@ -30,7 +31,27 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ai as ai_engine
 
 # --------------------------------------------------------------------------- 配置
-APP_VERSION = "v3.2"
+APP_VERSION = "v3.3"
+
+# ---- 派发并发上限：防"点十下发四十次调用"把预算烧穿 ----
+# 同时最多跑几个任务；多出来的排队等前面跑完（不是拒绝，也不是静默丢弃）
+AI_MAX_CONCURRENT_TASKS = max(1, int(os.getenv("AI_MAX_CONCURRENT_TASKS", "2") or 2))
+_pipeline_sem = None          # 懒创建，绑在当前事件循环上
+PIPELINE_RUNNING: set = set() # 正在调 AI 的任务 id
+PIPELINE_WAITING: set = set() # 已排队未开跑的任务 id
+
+
+def pipeline_semaphore():
+    global _pipeline_sem
+    if _pipeline_sem is None:
+        _pipeline_sem = asyncio.Semaphore(AI_MAX_CONCURRENT_TASKS)
+    return _pipeline_sem
+
+
+def pipeline_busy(task_id: int) -> bool:
+    return task_id in PIPELINE_RUNNING or task_id in PIPELINE_WAITING
+
+
 LEGACY_DEFAULT_SECRET = "your-secret-key-here-change-in-production"
 DEFAULT_ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "admin123")
 
@@ -110,6 +131,8 @@ DISPATCH_PLAN = [
     ("architect", "方案设计", "给出技术方案与实现路径"),
     ("developer", "执行处理", "按方案落地实现"),
     ("tester", "检查总结", "验证结果并输出检查总结"),
+    # v3.3：财务岗（成本/预算/投产比/风险），排在最后做收口
+    ("finance", "财务审核", "核算成本、评估预算、分析投入产出比与财务风险"),
 ]
 SUBTASK_ORDER = [t for _, t, _ in DISPATCH_PLAN]
 
@@ -525,6 +548,7 @@ def init_db():
             {"name": "架构师", "role": "architect", "capability_profile": "系统设计、技术选型、架构评审"},
             {"name": "开发工程师", "role": "developer", "capability_profile": "代码实现、单元测试、Bug修复"},
             {"name": "测试工程师", "role": "tester", "capability_profile": "测试用例、集成测试、质量报告"},
+            {"name": "财务专员", "role": "finance", "capability_profile": "成本核算、预算管理、投入产出比、财务风险提示"},
         ]
         for data in agents:
             row = db.query(Agent).filter(Agent.role == data["role"]).first()
@@ -1036,9 +1060,12 @@ async def task_detail(request: Request, task_id: int, db: Session = Depends(get_
         if s.status != "completed":
             seen_unfinished = True
 
+        is_finance = (s.title == "财务审核")
+        badge_fin = ' <span class="badge" style="background:#f39c12">💰 财务</span>' if is_finance else ''
+        left_color = "#f39c12" if is_finance else color
         subs_html += f"""
-        <div class="subtask" data-subtask-id="{s.id}" style="border-left-color:{color}">
-          <div class="row"><h4>{idx}. {esc(s.title)} <span class="badge" style="background:{color}">{text}</span></h4></div>
+        <div class="subtask" data-subtask-id="{s.id}" style="border-left-color:{left_color}">
+          <div class="row"><h4>{idx}. {esc(s.title)}{badge_fin} <span class="badge" style="background:{color}">{text}</span></h4></div>
           <p class="muted">{esc(s.description or '')}　·　👤 {esc(agent_name)}{retry_txt}{time_txt}</p>
           {error_html}
           {result_html}
@@ -1092,8 +1119,15 @@ async def task_detail(request: Request, task_id: int, db: Session = Depends(get_
         </div>
         """
 
+    if task.id in PIPELINE_WAITING:
+        action_block += (f'<div class="flash" style="background:#eef3ff;border-color:#a9c2f0;color:#26467f">'
+                         f'⏳ 已排队：并发上限 {AI_MAX_CONCURRENT_TASKS} 个任务，前面跑完自动开始。</div>')
+    elif task.id in PIPELINE_RUNNING:
+        action_block += (f'<div class="flash" style="background:#eafaf1;border-color:#a8dfc1;color:#1e6b45">'
+                         f'🤖 AI 正在执行，页面每 4 秒自动刷新。</div>')
+
     auto_refresh = ""
-    running = any(x.status == "in_progress" for x in subs) or (
+    running = task.id in PIPELINE_RUNNING or task.id in PIPELINE_WAITING or any(x.status == "in_progress" for x in subs) or (
         task.status == "dispatched" and any(x.status == "pending" for x in subs)
         and not pipeline_blockers(db, task))
     if running:
@@ -1157,6 +1191,7 @@ AI_STEP_HINT = {
     "方案设计": "给出技术方案：数据结构、接口/页面要点、关键取舍与风险，逐条编号。",
     "执行处理": "按方案产出可落地内容：文件清单 + 关键代码片段或操作步骤，不要空话。",
     "检查总结": "对照第一步的验收标准逐条核对，给出通过/未通过结论、遗留问题与改进建议。",
+    "财务审核": "按 1) 预计成本（人力/时间/资源，给出量化口径）2) 预算是否超支 3) 投入产出比与回本周期 4) 财务与合规风险提示，分四条作答；没有数据就用假设并标明假设。",
 }
 
 
@@ -1195,6 +1230,19 @@ async def run_ai_pipeline(task_id: int):
     3. 引擎回退必须留痕 —— 原定引擎没配密钥时按 FALLBACK_ORDER 换人，并写进 subtasks.provider 与消息流水，
        页面上显示为「Kimi（回退，原定 DeepSeek）」，不许冒充。
     """
+    PIPELINE_WAITING.add(task_id)
+    sem = pipeline_semaphore()
+    async with sem:                      # 并发上限：超出就排队，不拒绝也不丢
+        PIPELINE_WAITING.discard(task_id)
+        PIPELINE_RUNNING.add(task_id)
+        try:
+            await _run_pipeline_body(task_id)
+        finally:
+            # 无论成功、失败还是取消都要摘掉标记，否则任务会永远卡在"执行中"、也无法补跑
+            PIPELINE_RUNNING.discard(task_id)
+
+
+async def _run_pipeline_body(task_id: int):
     db = SessionLocal()
     try:
         task = db.query(Task).filter(Task.id == task_id).first()
@@ -1314,7 +1362,7 @@ async def dispatch_task(task_id: int, request: Request, bg: BackgroundTasks,
                        assigned_to=agents[role].id, status="pending"))
         created += 1
     log_message(db, "任务派发",
-                f"任务「{task.title}」已派发：需求分析 → 方案设计 → 执行处理 → 检查总结，共 {created} 个子任务。",
+                f"任务「{task.title}」已派发：需求分析 → 方案设计 → 执行处理 → 检查总结 → 财务审核，共 {created} 个子任务。",
                 user, task_id)
     db.commit()
 
@@ -1329,10 +1377,19 @@ async def dispatch_task(task_id: int, request: Request, bg: BackgroundTasks,
                              "auto_run": False,
                              "warning": f"未配置密钥：{tip}。子任务已建好，可手动执行或配好密钥后再跑。"})
 
+    return _schedule_pipeline(bg, task_id, created, "已交给 AI 依次执行（共 %d 步），页面会自动刷新进度。")
+
+
+def _schedule_pipeline(bg: BackgroundTasks, task_id: int, steps: int, ok_msg: str) -> JSONResponse:
+    if pipeline_busy(task_id):
+        return JSONResponse({"message": "already running", "created": steps, "auto_run": True,
+                             "warning": "该任务已经在执行或排队中，无需重复提交。"})
     bg.add_task(run_ai_pipeline, task_id)
-    return JSONResponse({"message": "Task dispatched successfully", "created": created,
-                         "auto_run": True,
-                         "warning": f"已交给 AI 依次执行（共 {created} 步），页面会自动刷新进度。"})
+    tip = ok_msg % steps
+    if len(PIPELINE_RUNNING) + len(PIPELINE_WAITING) >= AI_MAX_CONCURRENT_TASKS:
+        tip += f"当前并发上限 {AI_MAX_CONCURRENT_TASKS}，可能先排队。"
+    return JSONResponse({"message": "Task dispatched successfully", "created": steps,
+                         "auto_run": True, "warning": tip})
 
 
 @app.post("/tasks/{task_id}/ai-run")
@@ -1364,9 +1421,7 @@ async def ai_run_task(task_id: int, request: Request, bg: BackgroundTasks,
             s.error_message = None
     log_message(db, "AI 补跑", f"任务「{task.title}」开始补跑未完成的步骤。", user, task_id)
     db.commit()
-    bg.add_task(run_ai_pipeline, task_id)
-    return JSONResponse({"message": "pipeline started", "auto_run": True,
-                         "warning": "已开始依次执行未完成的步骤。"})
+    return _schedule_pipeline(bg, task_id, len(subs), "已开始依次执行未完成的步骤（共 %d 步）。")
 
 
 @app.post("/subtasks/{subtask_id}/start")
@@ -1617,6 +1672,8 @@ async def admin_providers(request: Request, db: Session = Depends(get_db)):
     <h2 style="margin-bottom:8px;color:#2c3e50">AI 引擎</h2>
     {AI_ENGINE_HELP}
     <p class="muted">当前绑定：{esc(bound)}</p>
+    <p class="muted">并发上限：<b>{AI_MAX_CONCURRENT_TASKS}</b> 个任务同时执行（变量 <code>AI_MAX_CONCURRENT_TASKS</code> 可改）；
+      此刻运行中 <b>{len(PIPELINE_RUNNING)}</b>，排队 <b>{len(PIPELINE_WAITING)}</b>。一行 5 步，按顺序串行调用。</p>
     <h3 style="margin:16px 0 8px;color:#2c3e50">员工 → 引擎绑定</h3>
     <p class="muted">哪一步用哪家，在这里改。改完保存即生效（只影响之后派发的任务）。</p>
     <table class="table"><thead><tr><th>员工</th><th>使用引擎</th></tr></thead><tbody>{bind_rows}</tbody></table>

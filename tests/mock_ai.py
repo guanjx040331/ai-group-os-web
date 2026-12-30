@@ -14,11 +14,40 @@
 import json
 import re
 import sys
-from http.server import BaseHTTPRequestHandler, HTTPServer
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+LOCK = threading.Lock()
+STATE = {"active": 0, "max_seen": 0, "calls": 0}
+DELAY = 0.6
 
 
 class H(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path.startswith("/stats"):
+            data = json.dumps(STATE).encode()
+            self.send_response(200)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
+        self.send_error(404)
+
     def do_POST(self):
+        with LOCK:
+            STATE["active"] += 1
+            STATE["calls"] += 1
+            STATE["max_seen"] = max(STATE["max_seen"], STATE["active"])
+        try:
+            time.sleep(DELAY)
+            self._reply()
+        finally:
+            with LOCK:
+                STATE["active"] -= 1
+
+    def _reply(self):
         n = int(self.headers.get("content-length") or 0)
         raw = self.rfile.read(n).decode("utf-8", "ignore")
         try:
@@ -52,4 +81,5 @@ class H(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     port = int(sys.argv[1]) if len(sys.argv) > 1 else 8199
-    HTTPServer(("127.0.0.1", port), H).serve_forever()
+    # 必须多线程：单线程 Server 会把并发请求排队，测出来的"最大并发"永远 1
+    ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()

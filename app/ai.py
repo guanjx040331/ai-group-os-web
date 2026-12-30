@@ -95,6 +95,7 @@ ROLE_DEFAULT_PROVIDER = {
     "architect": "deepseek",
     "developer": "deepseek",
     "tester": "doubao",
+    "finance": "doubao",
 }
 
 
