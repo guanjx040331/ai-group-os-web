@@ -13,7 +13,9 @@ AI Group OS 验收脚本（可对着本地或线上跑）
 依赖：pip install httpx
 """
 import argparse
+import re
 import sys
+from urllib.parse import unquote
 import threading
 
 import httpx
@@ -208,6 +210,7 @@ def main():
     print("[10] 修改密码")
     r = member.post("/account/password", data={"old_password": "wrong", "new_password": "newpass123"})
     check("旧密码错 → 拒绝", r.status_code == 303 and "err=" in r.headers.get("location", ""), r.status_code)
+    old_token = member.cookies.get("token")
     r = member.post("/account/password", data={"old_password": "test123456", "new_password": "newpass123"})
     check("改密成功", r.status_code == 303 and "ok=" in r.headers.get("location", ""), r.status_code)
     c2 = httpx.Client(base_url=base, follow_redirects=False, timeout=30)
@@ -217,8 +220,93 @@ def main():
     r = c3.post("/login", data={"username": uname, "password": "test123456"})
     check("旧密码已失效", r.status_code == 303 and "err=" in r.headers.get("location", ""))
 
+    # ---------- v3.1：会话版本 / 限流 / 管理页 / 筛选 ----------
+    print("[11] 改密后旧会话立即失效")
+    stale = httpx.Client(base_url=base, follow_redirects=False, timeout=30)
+    stale.cookies.set("token", old_token or "")
+    r = stale.get("/tasks")
+    check("改密前的旧 cookie → 跳登录", r.status_code == 303 and "/login" in r.headers.get("location", ""),
+          (r.status_code, r.headers.get("location")))
+    r = stale.get("/")
+    check("旧 cookie 打开首页不显示欢迎语", "欢迎回来" not in r.text)
+    r = c2.get("/tasks")
+    check("改密时下发的新 cookie 有效", r.status_code == 200, r.status_code)
+
+    print("[12] 登录失败限流")
+    victim_name = f"throttle{int(__import__('time').time()) % 100000}"
+    reg = httpx.Client(base_url=base, follow_redirects=False, timeout=30)
+    r = reg.post("/register", data={"username": victim_name, "password": "throttle123", "password2": "throttle123"})
+    check("限流测试账号注册成功", r.status_code == 303 and "ok=" in r.headers.get("location", ""), r.status_code)
+    probe = httpx.Client(base_url=base, follow_redirects=False, timeout=30)
+    tips = []
+    for i in range(5):
+        r = probe.post("/login", data={"username": victim_name, "password": "bad-password"})
+        tips.append(unquote(r.headers.get("location", "")))
+    check("前 4 次失败提示剩余次数", "还可尝试" in tips[0] and "还可尝试 4 次" in tips[0], tips[0])
+    check("第 5 次失败提示临时锁定", "临时锁定" in tips[-1], tips[-1])
+    r = probe.post("/login", data={"username": victim_name, "password": "throttle123"})
+    lock_loc = unquote(r.headers.get("location", ""))
+    check("锁定期内即使密码正确也被拦", r.status_code == 303 and "分钟后再试" in lock_loc, lock_loc)
+    r = probe.post("/login", data={"username": "admin", "password": admin_pw})
+    check("限流只锁该账号，不影响其他账号", r.status_code == 303 and r.headers.get("location") == "/tasks",
+          r.headers.get("location"))
+
+    print("[13] Secure Cookie")
+    https_cli = httpx.Client(base_url=base, follow_redirects=False, timeout=30,
+                             headers={"x-forwarded-proto": "https"})
+    r = https_cli.post("/login", data={"username": "admin", "password": admin_pw})
+    sc = r.headers.get("set-cookie", "")
+    check("https 登录下发 Secure Cookie", "secure" in sc.lower(), sc[:120])
+    plain_cli = httpx.Client(base_url=base, follow_redirects=False, timeout=30)
+    r = plain_cli.post("/login", data={"username": "admin", "password": admin_pw})
+    sc = r.headers.get("set-cookie", "")
+    check("http 登录不带 Secure（本地调试可用）", "secure" not in sc.lower(), sc[:120])
+
+    print("[14] 用户管理")
+    r = c2.get("/admin/users")
+    check("非管理员访问用户管理被拦截", r.status_code == 303 and "err=" in r.headers.get("location", ""), r.status_code)
+    html = admin.get("/admin/users").text
+    check("管理员用户管理页 200 且列出账号", victim_name in html and "重置密码" in html)
+    m = re.search(r"<strong>" + re.escape(victim_name) + r"</strong>.*?/admin/users/(\d+)/reset", html, re.S | re.I)
+    check("能定位到目标账号 ID", bool(m))
+    vid = int(m.group(1)) if m else 0
+    victim_cookie = reg.cookies.get("token")
+    r = admin.post(f"/admin/users/{vid}/reset")
+    loc = unquote(r.headers.get("location", ""))
+    check("重置密码成功并回显新密码", r.status_code == 303 and "新密码" in loc, loc[:100])
+    mm = re.search(r"新密码\s+([A-Za-z0-9_\-]+)", loc)
+    temp_pw = mm.group(1) if mm else ""
+    check("能解析出临时密码", bool(temp_pw), loc[:120])
+    v2 = httpx.Client(base_url=base, follow_redirects=False, timeout=30)
+    r = v2.post("/login", data={"username": victim_name, "password": temp_pw})
+    check("临时密码可登录", r.status_code == 303 and r.headers.get("location") == "/tasks", r.headers.get("location"))
+    r = v2.post("/login", data={"username": victim_name, "password": "throttle123"})
+    check("旧密码已被重置", r.status_code == 303 and "err=" in r.headers.get("location", ""))
+    vstale = httpx.Client(base_url=base, follow_redirects=False, timeout=30)
+    vstale.cookies.set("token", victim_cookie or "")
+    r = vstale.get("/tasks")
+    check("被重置账号的旧 cookie 立即失效", r.status_code == 303 and "/login" in r.headers.get("location", ""), r.status_code)
+    r = admin.post(f"/admin/users/{vid}/delete")
+    check("删除无任务账号成功", r.status_code == 303 and "ok=" in r.headers.get("location", ""),
+          r.headers.get("location"))
+    check("删除后名单里没有该账号", victim_name not in admin.get("/admin/users").text)
+    r = admin.post("/admin/users/1/delete")
+    check("不能删除自己", r.status_code == 303 and "err=" in r.headers.get("location", ""),
+          r.headers.get("location"))
+
+    print("[15] 消息按任务筛选")
+    r = admin.get(f"/messages?task_id={task_id}")
+    check("按任务筛选 200", r.status_code == 200, r.status_code)
+    check("筛选结果只含该任务", f"任务#{task_id}" in r.text and "看全部" in r.text)
+    r = admin.get("/messages?task_id=999999")
+    check("无流水的任务显示空态", "还没有流水记录" in r.text)
+    r = admin.get("/messages?task_id=abc")
+    check("非法 task_id 不报错", r.status_code == 200, r.status_code)
+    r = member.get(f"/messages?task_id={task_id}")
+    check("成员看不到别人的任务流水（筛选不绕过权限）", r.status_code == 200 and f"任务#{task_id}" not in r.text)
+
     # ---------- 清理 ----------
-    print("[11] 清理与退出")
+    print("[16] 清理与退出")
     r = admin.post(f"/tasks/{task_id}/delete")
     check("删除任务成功", r.status_code == 303 and "ok=" in r.headers.get("location", ""), r.status_code)
     admin.post(f"/tasks/{rid}/delete")

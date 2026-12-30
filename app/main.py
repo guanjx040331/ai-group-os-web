@@ -20,6 +20,7 @@ from contextlib import asynccontextmanager
 import os
 import secrets
 import sys
+from urllib.parse import quote as url_quote
 
 from jose import JWTError, jwt
 from passlib.context import CryptContext
@@ -119,7 +120,7 @@ DEFAULT_PW_USERS: set = set()
 
 
 # --------------------------------------------------------------------------- 模型
-# 注意：与线上库结构完全一致，新增功能不靠加字段（避免 SQLite 无法在线迁移）
+# v3.1：新增列一律走启动幂等迁移（REQUIRED_COLUMNS），不要求手工改库
 class User(Base):
     __tablename__ = "users"
     id = Column(Integer, primary_key=True, index=True)
@@ -127,6 +128,8 @@ class User(Base):
     hashed_password = Column(String)
     role = Column(String, default="user")
     created_at = Column(DateTime, default=datetime.utcnow)
+    # v3.1：会话版本号。改密/重置密码时 +1，旧 token 立即失效
+    token_version = Column(Integer, default=0)
     tasks = relationship("Task", back_populates="creator")
 
 
@@ -214,9 +217,12 @@ def get_password_hash(password: str) -> str:
     return pwd_context.hash(password)
 
 
-def create_access_token(data: dict) -> str:
-    payload = data.copy()
-    payload.update({"exp": datetime.utcnow() + timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)})
+def create_access_token(user: "User") -> str:
+    payload = {
+        "sub": user.username,
+        "ver": int(user.token_version or 0),
+        "exp": datetime.utcnow() + timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES),
+    }
     return jwt.encode(payload, SECRET_KEY, algorithm=ALGORITHM)
 
 
@@ -234,6 +240,10 @@ def get_current_user(request: Request, db: Session):
     user = db.query(User).filter(User.username == username).first()
     if user is None:
         raise HTTPException(status_code=401, detail="账号不存在")
+    # 会话版本比对：改密/被重置后，旧 token 立刻作废（不只是清 cookie）
+    token_ver = payload.get("ver", 0)
+    if int(token_ver or 0) != int(user.token_version or 0):
+        raise HTTPException(status_code=401, detail="登录凭证已失效，请重新登录")
     return user
 
 
@@ -244,12 +254,64 @@ def get_user_optional(request: Request, db: Session):
         return None
 
 
-def set_auth_cookie(response, token: str):
+def is_https(request: Request) -> bool:
+    """Railway 在边缘终结 TLS，用 x-forwarded-proto 判断真实协议。"""
+    proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+    if proto:
+        return proto == "https"
+    return request.url.scheme == "https"
+
+
+def set_auth_cookie(response, token: str, secure: bool = False):
     response.set_cookie(
         key="token", value=token, max_age=COOKIE_MAX_AGE,
-        path="/", httponly=True, samesite="lax",
+        path="/", httponly=True, samesite="lax", secure=secure,
     )
     return response
+
+
+# ---- 登录限流：内存滑动窗口。公网 + 默认口令，不设限等于开着门让人穷举 ----
+# 账号维度 5 次即锁；IP 维度阈值放宽到 30 次，只拦扫号撞库，避免共享出口 IP 被误伤。
+LOGIN_FAILS: dict = {}          # key -> [timestamp, ...]
+LOGIN_WINDOW_SEC = 600          # 统计窗口 10 分钟
+LOGIN_MAX_FAILS_USER = 5
+LOGIN_MAX_FAILS_IP = 30
+LOGIN_LOCK_SEC = 600            # 锁 10 分钟
+
+
+def _hits(key: str, now: float) -> list:
+    hits = [t for t in LOGIN_FAILS.get(key, []) if now - t < LOGIN_WINDOW_SEC]
+    LOGIN_FAILS[key] = hits
+    return hits
+
+
+def login_locked(username: str, ip: str) -> int:
+    """返回还需等待的秒数，0 表示未锁定。"""
+    now = datetime.utcnow().timestamp()
+    worst = 0
+    for key, limit in (("u:" + username.lower(), LOGIN_MAX_FAILS_USER),
+                       ("ip:" + ip, LOGIN_MAX_FAILS_IP)):
+        hits = _hits(key, now)
+        if len(hits) >= limit:
+            wait = int(LOGIN_WINDOW_SEC - (now - hits[len(hits) - limit])) + 1
+            worst = max(worst, min(wait, LOGIN_LOCK_SEC))
+    return worst
+
+
+def record_login_fail(username: str, ip: str) -> None:
+    now = datetime.utcnow().timestamp()
+    LOGIN_FAILS.setdefault("u:" + username.lower(), []).append(now)
+    LOGIN_FAILS.setdefault("ip:" + ip, []).append(now)
+
+
+def remaining_tries(username: str) -> int:
+    hits = _hits("u:" + username.lower(), datetime.utcnow().timestamp())
+    return max(0, LOGIN_MAX_FAILS_USER - len(hits))
+
+
+def clear_login_fails(username: str) -> None:
+    """登录成功只清账号计数；IP 计数保留，避免换个密码就重置爆破计数。"""
+    LOGIN_FAILS.pop("u:" + username.lower(), None)
 
 
 def is_admin(user: User) -> bool:
@@ -365,9 +427,12 @@ def render(title: str, body: str, user: Optional[User] = None, notice: str = "",
             f'（{"管理员" if is_admin(user) else "成员"}）'
             '<a href="/account/password">修改密码</a><a href="/logout">退出</a>'
         )
+        items = list(NAV_ITEMS)
+        if is_admin(user):
+            items.append(("/admin/users", "用户"))
         nav = "".join(
             f'<a href="{href}"{" class=active" if href == active else ""}>{text}</a>'
-            for href, text in NAV_ITEMS
+            for href, text in items
         )
     else:
         who = '<a href="/login">登录</a><a href="/register">注册</a>'
@@ -385,6 +450,7 @@ def render(title: str, body: str, user: Optional[User] = None, notice: str = "",
 # --------------------------------------------------------------------------- 初始化
 # v3 新增列。旧库（线上那份）不会有这些列，必须在线补齐，否则 ORM 一查就 no such column。
 REQUIRED_COLUMNS = {
+    "users": [("token_version", "INTEGER DEFAULT 0")],
     "tasks": [("result", "TEXT"), ("completed_at", "DATETIME")],
     "subtasks": [
         ("error_message", "TEXT"),
@@ -587,11 +653,28 @@ async def login(request: Request, db: Session = Depends(get_db)):
     form = await request.form()
     username = (form.get("username") or "").strip()
     password = form.get("password") or ""
+    ip = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip() or (
+        request.client.host if request.client else "unknown")
+
+    wait = login_locked(username, ip)
+    if wait:
+        return RedirectResponse(url=f"/login?err=尝试次数过多，请 {wait // 60 + 1} 分钟后再试", status_code=303)
+
     user = db.query(User).filter(User.username == username).first()
     if not user or not verify_password(password, user.hashed_password):
-        return RedirectResponse(url="/login?err=用户名或密码错误", status_code=303)
+        record_login_fail(username, ip)
+        remain = remaining_tries(username)
+        if remain:
+            tip = f"用户名或密码错误，还可尝试 {remain} 次"
+        else:
+            tip = "用户名或密码错误，该账号已临时锁定 10 分钟"
+            log_message(db, "安全告警", f"账号「{username or '(空)'}」连续登录失败达上限，已临时锁定。来源 IP：{ip}")
+            db.commit()
+        return RedirectResponse(url=f"/login?err={tip}", status_code=303)
+
+    clear_login_fails(username)
     response = RedirectResponse(url="/tasks", status_code=303)
-    return set_auth_cookie(response, create_access_token({"sub": user.username}))
+    return set_auth_cookie(response, create_access_token(user), secure=is_https(request))
 
 
 @app.get("/register", response_class=HTMLResponse)
@@ -622,7 +705,7 @@ async def register(request: Request, db: Session = Depends(get_db)):
     log_message(db, "账号注册", f"新成员「{username}」注册成功。", user)
     db.commit()
     response = RedirectResponse(url="/tasks?ok=注册成功，已为你登录", status_code=303)
-    return set_auth_cookie(response, create_access_token({"sub": user.username}))
+    return set_auth_cookie(response, create_access_token(user), secure=is_https(request))
 
 
 PASSWORD_BODY = """
@@ -658,10 +741,12 @@ async def change_password(request: Request, db: Session = Depends(get_db)):
     if len(new) < 6:
         return RedirectResponse(url="/account/password?err=新密码至少 6 位", status_code=303)
     user.hashed_password = get_password_hash(new)
+    user.token_version = int(user.token_version or 0) + 1   # 其他设备上的旧 token 立即作废
     DEFAULT_PW_USERS.discard(user.id)
-    log_message(db, "安全", f"「{user.username}」修改了登录密码。", user)
+    log_message(db, "安全", f"「{user.username}」修改了登录密码，其他设备上的登录已失效。", user)
     db.commit()
-    return RedirectResponse(url="/?ok=密码已更新", status_code=303)
+    response = RedirectResponse(url="/?ok=密码已更新，其他设备已退出", status_code=303)
+    return set_auth_cookie(response, create_access_token(user), secure=is_https(request))
 
 
 @app.get("/logout")
@@ -1180,25 +1265,147 @@ async def messages_page(request: Request, db: Session = Depends(get_db)):
     user = get_user_optional(request, db)
     if not user:
         return goto_login()
+
+    task_id_raw = request.query_params.get("task_id") or ""
+    try:
+        task_id = int(task_id_raw)
+    except ValueError:
+        task_id = 0
+
     q = db.query(Message)
     if not is_admin(user):
         q = q.filter((Message.sender_id == user.id) | (Message.task_id.in_(
             db.query(Task.id).filter(Task.created_by == user.id)
         )))
+    if task_id:
+        q = q.filter(Message.task_id == task_id)
     msgs = q.order_by(Message.created_at.desc()).limit(80).all()
+
     items = ""
     for m in msgs:
+        link = f'<a href="/tasks/{m.task_id}" style="color:#667eea">任务#{m.task_id}</a>' if m.task_id else ""
+        sub = f'<span class="muted">子任务#{m.subtask_id}</span>' if m.subtask_id else ""
         items += f"""
         <div class="list-item">
           <div class="row"><span class="badge" style="background:#667eea">{esc(m.message_type or '')}</span>
-          <span class="muted">{m.created_at.strftime('%m-%d %H:%M:%S')}</span></div>
+          <span class="muted">{link} {sub} {m.created_at.strftime('%m-%d %H:%M:%S')}</span></div>
           <p style="margin-top:10px;line-height:1.7;color:#444">{esc(m.content or '')}</p>
         </div>
         """
     if not items:
-        items = '<div class="empty">还没有消息。创建并派发任务后，这里会记录每一步。</div>'
-    body = f'<h2 style="margin-bottom:16px;color:#2c3e50">消息记录</h2>{items}'
+        items = ('<div class="empty">这个任务还没有流水记录。</div>' if task_id
+                 else '<div class="empty">还没有消息。创建并派发任务后，这里会记录每一步。</div>')
+    scope = f'<p class="muted">只看任务 #{task_id} · <a href="/messages" style="color:#667eea">看全部</a></p>' if task_id else ""
+    body = f'<h2 style="margin-bottom:10px;color:#2c3e50">消息记录</h2>{scope}{items}'
     return render("消息", body, user, notice_from(request), "/messages")
+
+
+# --------------------------------------------------------------------------- 用户管理（v3.1）
+def admin_gate(request: Request, db: Session):
+    """返回 (user, None) 或 (None, 重定向)。"""
+    user = get_user_optional(request, db)
+    if not user:
+        return None, goto_login()
+    if not is_admin(user):
+        return None, RedirectResponse(url="/?err=仅管理员可访问用户管理", status_code=303)
+    return user, None
+
+
+def count_admins(db: Session) -> int:
+    return db.query(User).filter(User.role == "admin").count()
+
+
+@app.get("/admin/users", response_class=HTMLResponse)
+async def admin_users(request: Request, db: Session = Depends(get_db)):
+    me, gate = admin_gate(request, db)
+    if gate:
+        return gate
+    users = db.query(User).order_by(User.id).all()
+    rows = ""
+    for u in users:
+        n_tasks = db.query(Task).filter(Task.created_by == u.id).count()
+        tags = f'<span class="badge" style="background:{"#e74c3c" if u.role == "admin" else "#667eea"}">{esc(u.role or "user")}</span>'
+        if u.id in DEFAULT_PW_USERS:
+            tags += ' <span class="badge" style="background:#f39c12">默认口令</span>'
+        if u.id == me.id:
+            tags += ' <span class="badge" style="background:#2ecc71">当前登录</span>'
+        ops = ""
+        if u.id != me.id:
+            ops = f"""
+            <form method="post" action="/admin/users/{u.id}/reset" style="display:inline"
+                  onsubmit="return confirm('把「{esc(u.username)}」的密码重置为随机密码？该账号其他设备会立即掉线。')">
+              <button class="btn" style="background:#f39c12;padding:6px 12px;font-size:13px">重置密码</button>
+            </form>
+            <form method="post" action="/admin/users/{u.id}/delete" style="display:inline"
+                  onsubmit="return confirm('删除账号「{esc(u.username)}」？此操作不可恢复。')">
+              <button class="btn" style="background:#e74c3c;padding:6px 12px;font-size:13px">删除</button>
+            </form>
+            """
+        else:
+            ops = '<span class="muted">—（不能删自己）</span>'
+        rows += f"""
+        <tr>
+          <td>{u.id}</td>
+          <td><strong>{esc(u.username)}</strong><br>{tags}</td>
+          <td>{u.created_at.strftime('%Y-%m-%d %H:%M') if u.created_at else '-'}</td>
+          <td>{n_tasks}</td>
+          <td>{ops}</td>
+        </tr>
+        """
+    body = f"""
+    <h2 style="margin-bottom:8px;color:#2c3e50">用户管理</h2>
+    <p class="muted">共 {len(users)} 个账号。重置密码后旧登录立即失效，随机密码只在此处显示一次。</p>
+    <table class="table">
+      <thead><tr><th>ID</th><th>账号</th><th>注册时间</th><th>任务数</th><th>操作</th></tr></thead>
+      <tbody>{rows}</tbody>
+    </table>
+    """
+    return render("用户管理", body, me, notice_from(request), "/admin/users")
+
+
+@app.post("/admin/users/{uid}/reset")
+async def admin_reset_password(uid: int, request: Request, db: Session = Depends(get_db)):
+    me, gate = admin_gate(request, db)
+    if gate:
+        return gate
+    target = db.query(User).filter(User.id == uid).first()
+    if not target:
+        return RedirectResponse(url="/admin/users?err=账号不存在", status_code=303)
+    temp = secrets.token_urlsafe(9)[:12]
+    target.hashed_password = get_password_hash(temp)
+    target.token_version = int(target.token_version or 0) + 1
+    DEFAULT_PW_USERS.discard(target.id)
+    clear_login_fails(target.username)   # 管理员重置 = 顺手解锁，别把人锁在门外
+    log_message(db, "安全", f"管理员「{me.username}」重置了「{target.username}」的密码。", me)
+    db.commit()
+    return RedirectResponse(
+        url=f"/admin/users?ok=已重置：{url_quote(target.username)} 新密码 {url_quote(temp)}（仅显示一次，请立即记录）",
+        status_code=303)
+
+
+@app.post("/admin/users/{uid}/delete")
+async def admin_delete_user(uid: int, request: Request, db: Session = Depends(get_db)):
+    me, gate = admin_gate(request, db)
+    if gate:
+        return gate
+    target = db.query(User).filter(User.id == uid).first()
+    if not target:
+        return RedirectResponse(url="/admin/users?err=账号不存在", status_code=303)
+    if target.id == me.id:
+        return RedirectResponse(url="/admin/users?err=不能删除当前登录的账号", status_code=303)
+    if target.role == "admin" and count_admins(db) <= 1:
+        return RedirectResponse(url="/admin/users?err=至少要保留一个管理员", status_code=303)
+    n_tasks = db.query(Task).filter(Task.created_by == target.id).count()
+    if n_tasks:
+        return RedirectResponse(url=f"/admin/users?err=该账号名下还有 {n_tasks} 个任务，先转移或删除任务再删账号", status_code=303)
+    name = target.username
+    # 消息里保留流水内容，但不留悬空外键（Postgres 会直接报错）
+    db.query(Message).filter(Message.sender_id == target.id).update({Message.sender_id: None})
+    db.query(Message).filter(Message.receiver_id == target.id).update({Message.receiver_id: None})
+    db.delete(target)
+    log_message(db, "安全", f"管理员「{me.username}」删除了账号「{name}」。", me)
+    db.commit()
+    return RedirectResponse(url=f"/admin/users?ok=已删除账号「{url_quote(name)}」", status_code=303)
 
 
 # --------------------------------------------------------------------------- 错误页
