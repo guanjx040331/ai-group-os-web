@@ -449,6 +449,44 @@ def main():
     r = admin.get("/tasks")
     check("导航里有看板与统计入口", 'href="/board"' in r.text and 'href="/stats"' in r.text)
 
+    print("[15h] v3.7 超时提醒")
+    r = admin.post("/tasks/create", data={"title": "超时提醒验收", "description": "派发后不跑，等扫描", "priority": "1"})
+    mm = re.search(r"/tasks/(\d+)", r.headers.get("location", ""))
+    tid = int(mm.group(1)) if mm else 0
+    admin.post(f"/tasks/{tid}/dispatch")
+    r = admin.post("/admin/timeouts/sweep?sub_minutes=-1&task_minutes=0")
+    check("扫出「派发后一步没动」", r.status_code == 200 and r.json().get("created", 0) >= 1, r.text[:120])
+    r = admin.post("/admin/timeouts/sweep?sub_minutes=-1&task_minutes=0")
+    check("同一个任务不重复提醒", r.status_code == 200 and r.json().get("created") == 0, r.text[:120])
+    r = admin.get("/messages")
+    check("消息里出现「超时提醒」", "超时提醒" in r.text)
+    r = admin.get("/messages?g=alert")
+    check("「提醒」分组能单独筛出来", r.status_code == 200 and "超时提醒" in r.text, r.status_code)
+
+    html = admin.get(f"/tasks/{tid}").text
+    mm2 = re.search(r"/subtasks/(\d+)/start", html)
+    sid = int(mm2.group(1)) if mm2 else 0
+    if not sid:
+        check("详情页能找到步骤「开始」按钮", False, "没解析到 /subtasks/N/start")
+    else:
+        r = admin.post(f"/subtasks/{sid}/start")
+        check("把第 1 步置为执行中", r.status_code == 200 and r.json().get("message") == "started",
+              r.text[:80])
+        r = admin.post("/admin/timeouts/sweep?sub_minutes=0&task_minutes=-1")
+        check("扫出「步骤卡住」", r.status_code == 200 and r.json().get("created", 0) >= 1, r.text[:120])
+        r = admin.post("/admin/timeouts/sweep?sub_minutes=0&task_minutes=-1")
+        check("步骤提醒同样不重复", r.status_code == 200 and r.json().get("created") == 0, r.text[:120])
+
+    r = member.post("/admin/timeouts/sweep")
+    check("普通成员不能手动扫超时", r.status_code == 303, r.status_code)
+    r = anon.post("/admin/timeouts/sweep")
+    check("匿名不能手动扫超时", r.status_code == 303 and "/login" in r.headers.get("location", ""),
+          r.headers.get("location"))
+    r = admin.post("/admin/timeouts/sweep?sub_minutes=abc")
+    check("非法阈值参数返回 400", r.status_code == 400, r.status_code)
+    admin.post(f"/tasks/{tid}/delete")
+    check("超时扫描写进操作日志", "超时扫描" in admin.get("/admin/audit").text)
+
     # ---------- 清理 ----------
     print("[16] 清理与退出")
     r = admin.post(f"/tasks/{task_id}/delete")

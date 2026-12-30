@@ -34,7 +34,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ai as ai_engine
 
 # --------------------------------------------------------------------------- 配置
-APP_VERSION = "v3.6"
+APP_VERSION = "v3.7"
 
 # ---- 派发并发上限：防"点十下发四十次调用"把预算烧穿 ----
 # 同时最多跑几个任务；多出来的排队等前面跑完（不是拒绝，也不是静默丢弃）
@@ -53,6 +53,23 @@ def pipeline_semaphore():
 
 def pipeline_busy(task_id: int) -> bool:
     return task_id in PIPELINE_RUNNING or task_id in PIPELINE_WAITING
+
+
+# ---- 超时提醒（v3.7）：负数=关闭该项，0=即刻超时（排障用），正数=阈值分钟 ----
+def _env_int(name: str, default: int) -> int:
+    raw = (os.getenv(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        print(f"⚠️  {name}={raw} 不是整数，按默认 {default} 处理", file=sys.stderr)
+        return default
+
+
+TIMEOUT_TASK_MIN = _env_int("TASK_TIMEOUT_MINUTES", 120)    # 已派发但一步没开始
+TIMEOUT_SUB_MIN = _env_int("SUBTASK_TIMEOUT_MINUTES", 30)   # 执行中的步骤卡住
+TIMEOUT_SWEEP_SEC = max(30, _env_int("TIMEOUT_SWEEP_SECONDS", 300))
 
 
 LEGACY_DEFAULT_SECRET = "your-secret-key-here-change-in-production"
@@ -237,6 +254,8 @@ class Task(Base):
     # v3 新增：整任务的最终产出汇总 + 完成时间（旧库由启动迁移自动补齐）
     result = Column(Text, nullable=True)
     completed_at = Column(DateTime, nullable=True)
+    # v3.7：超时提醒时间戳，避免同一个任务被反复提醒
+    timeout_notified_at = Column(DateTime, nullable=True)
     creator = relationship("User", back_populates="tasks")
     subtasks = relationship("SubTask", back_populates="task", cascade="all, delete-orphan")
 
@@ -259,6 +278,8 @@ class SubTask(Base):
     retry_count = Column(Integer, default=0)
     completed_at = Column(DateTime, nullable=True)
     failed_at = Column(DateTime, nullable=True)
+    # v3.7：超时提醒时间戳（步骤级），同样只提醒一次
+    timeout_notified_at = Column(DateTime, nullable=True)
     task = relationship("Task", back_populates="subtasks")
     agent = relationship("Agent", back_populates="subtasks")
 
@@ -448,6 +469,7 @@ MSG_GROUPS = [
     ("task", "任务", ("任务创建", "任务派发", "任务完成", "任务重置", "任务删除", "任务状态")),
     ("step", "步骤", ("子任务开始", "子任务完成", "子任务失败", "子任务重试")),
     ("secure", "账号与安全", ("账号注册", "安全", "安全告警", "引擎绑定")),
+    ("alert", "提醒", ("超时提醒",)),
 ]
 MSG_GROUP_MAP = {key: types for key, _label, types in MSG_GROUPS if key}
 
@@ -648,7 +670,7 @@ def render(title: str, body: str, user: Optional[User] = None, notice: str = "",
 REQUIRED_COLUMNS = {
     "users": [("token_version", "INTEGER DEFAULT 0"), ("last_read_at", "DATETIME")],
     "agents": [("provider", "TEXT")],
-    "tasks": [("result", "TEXT"), ("completed_at", "DATETIME")],
+    "tasks": [("result", "TEXT"), ("completed_at", "DATETIME"), ("timeout_notified_at", "DATETIME")],
     "subtasks": [
         ("error_message", "TEXT"),
         ("started_at", "DATETIME"),
@@ -656,6 +678,7 @@ REQUIRED_COLUMNS = {
         ("retry_count", "INTEGER DEFAULT 0"),
         ("completed_at", "DATETIME"),
         ("failed_at", "DATETIME"),
+        ("timeout_notified_at", "DATETIME"),
     ],
     "messages": [("subtask_id", "INTEGER")],
 }
@@ -760,10 +783,111 @@ def init_db():
         db.close()
 
 
+# --------------------------------------------------------------------------- 超时提醒（v3.7）
+def sweep_timeouts(sub_minutes=None, task_minutes=None, limit: int = 50) -> int:
+    """扫一遍卡住的步骤/任务，写一条「超时提醒」进消息表。
+
+    阈值语义：负数=跳过该项，0=即刻算超时（排障用），正数=分钟阈值。
+    防重复：靠 tasks/subtasks.timeout_notified_at，同一条只提醒一次。
+    独立 session + 短事务 + 按主键更新，不持有 ORM 对象跨请求。
+    """
+    sub_min = TIMEOUT_SUB_MIN if sub_minutes is None else int(sub_minutes)
+    task_min = TIMEOUT_TASK_MIN if task_minutes is None else int(task_minutes)
+    if sub_min < 0 and task_min < 0:
+        return 0
+
+    db = SessionLocal()
+    hits = 0
+    try:
+        now = datetime.utcnow()
+
+        # 1) 正在执行的步骤卡住不动
+        if sub_min >= 0:
+            deadline = now - timedelta(minutes=sub_min)
+            rows = db.query(SubTask).filter(
+                SubTask.status == "in_progress",
+                SubTask.started_at.isnot(None),
+                SubTask.started_at < deadline,
+                SubTask.timeout_notified_at.is_(None),
+            ).order_by(SubTask.id).limit(limit).all()
+            for s in rows:
+                task = db.query(Task).filter(Task.id == s.task_id).first()
+                if not task:
+                    continue
+                mins = int((now - s.started_at).total_seconds() // 60)
+                s.timeout_notified_at = now
+                db.add(Message(message_type="超时提醒",
+                               content=(f"任务「{task.title}」第「{s.title}」步已执行 {mins} 分钟仍未结束，"
+                                        f"多半是引擎没响应或卡住了。到详情页可以点「失败」写下原因再重试。"),
+                               task_id=task.id, subtask_id=s.id))
+                hits += 1
+            if rows:
+                db.commit()
+
+        # 2) 已派发但一步都没开始
+        if task_min >= 0:
+            deadline = now - timedelta(minutes=task_min)
+            rows = db.query(Task).filter(
+                Task.status == "dispatched",
+                Task.created_at < deadline,
+                Task.timeout_notified_at.is_(None),
+            ).order_by(Task.id).limit(limit).all()
+            for t in rows:
+                subs = db.query(SubTask).filter(SubTask.task_id == t.id).all()
+                if not subs or any(s.status != "pending" for s in subs):
+                    continue      # 已经在动，不算卡住
+                mins = int((now - t.created_at).total_seconds() // 60)
+                t.timeout_notified_at = now
+                db.add(Message(message_type="超时提醒",
+                               content=(f"任务「{t.title}」派发 {mins} 分钟，{len(subs)} 个步骤一个都没开始。"
+                                        f"常见原因：没配 AI 密钥（去「AI 引擎」页看哪家未配置）或队列已满。"
+                                        f"处理好后到详情页点「继续 AI 执行」。"),
+                               task_id=t.id))
+                hits += 1
+            if rows:
+                db.commit()
+
+        return hits
+    except Exception as e:
+        print(f"⚠️  超时扫描出错：{e}", file=sys.stderr)
+        return hits
+    finally:
+        db.close()
+
+
+async def timeout_loop():
+    """后台循环。所有异常都在里面吞掉，绝不让它把服务带崩。"""
+    while True:
+        try:
+            n = await asyncio.to_thread(sweep_timeouts)
+            if n:
+                print(f"⏱️  超时提醒：本次新增 {n} 条")
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            print(f"⚠️  超时循环异常：{e}", file=sys.stderr)
+        await asyncio.sleep(TIMEOUT_SWEEP_SEC)
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     init_db()
-    yield
+    sweeper = None
+    if TIMEOUT_TASK_MIN >= 0 or TIMEOUT_SUB_MIN >= 0:
+        sweeper = asyncio.create_task(timeout_loop())
+        print(f"⏱️  超时提醒已启用：步骤阈值 {TIMEOUT_SUB_MIN} 分钟 / 任务阈值 {TIMEOUT_TASK_MIN} 分钟，"
+              f"每 {TIMEOUT_SWEEP_SEC} 秒扫一次（负数=关闭该项）")
+    else:
+        print("⏱️  超时提醒已关闭（两个阈值都是负数）")
+    try:
+        yield
+    finally:
+        if sweeper is not None:
+            sweeper.cancel()
+            try:
+                await sweeper
+            except asyncio.CancelledError:
+                pass
 
 
 app = FastAPI(title="AI Group OS", lifespan=lifespan)
@@ -1640,6 +1764,8 @@ async def start_subtask(subtask_id: int, request: Request, db: Session = Depends
     if is_retry:
         sub.retry_count = (sub.retry_count or 0) + 1
     sub.status = "in_progress"
+    # v3.7 修正：手动点「开始」也要记开始时间，否则超时扫描（以及导出里的耗时）看不到这一步
+    sub.started_at = datetime.utcnow()
     pos = seq.index(sub) + 1
     if is_retry:
         log_message(db, "子任务重试",
@@ -2427,6 +2553,27 @@ async def admin_delete_user(uid: int, request: Request, db: Session = Depends(ge
 
 
 # --------------------------------------------------------------------------- 错误页
+@app.post("/admin/timeouts/sweep")
+async def admin_sweep_timeouts(request: Request, db: Session = Depends(get_db)):
+    """手动扫一次超时（排障用）。不传参数就按环境变量里的阈值。"""
+    me, gate = admin_gate(request, db)
+    if gate:
+        return gate
+    raw_sub = (request.query_params.get("sub_minutes") or "").strip()
+    raw_task = (request.query_params.get("task_minutes") or "").strip()
+    try:
+        sub_v = int(raw_sub) if raw_sub else None
+        task_v = int(raw_task) if raw_task else None
+    except ValueError:
+        return JSONResponse({"ok": False, "error": "sub_minutes / task_minutes 必须是整数"}, status_code=400)
+    n = sweep_timeouts(sub_minutes=sub_v, task_minutes=task_v)
+    audit(db, me, "超时扫描", "system", None, f"手动扫描，新增 {n} 条提醒", request)
+    db.commit()
+    return JSONResponse({"ok": True, "created": n,
+                         "sub_minutes": TIMEOUT_SUB_MIN if sub_v is None else sub_v,
+                         "task_minutes": TIMEOUT_TASK_MIN if task_v is None else task_v})
+
+
 @app.exception_handler(404)
 async def not_found(request: Request, exc):
     body = f'<div class="card"><h2>404 · 看着不像有这个页面</h2><p class="muted">{esc(str(exc.detail) if hasattr(exc, "detail") else "")}</p><a class="btn" href="/">回首页</a></div>'
