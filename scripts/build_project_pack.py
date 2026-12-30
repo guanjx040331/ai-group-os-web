@@ -142,6 +142,14 @@ PROJECT = {
 
 # 每日作业链（北京时间，周一到周五）。平台按点建单，脚本回填；平台不执行。
 ROUTINES = [
+    # v3.10：这两条不由外部脚本跑，平台自己抓、自己算（executor 非空即自算）
+    {"code": "platform_fetch", "name": "09:32 平台抓日线", "at_time": "09:32", "grace_minutes": 30,
+     "executor": "fetch_daily",
+     "checklist": "平台自己从腾讯抓全部盯盘标的的前复权日线（800 根），写进平台行情库。不读本地文件。"},
+    {"code": "platform_gate", "name": "09:33 平台算池闸门", "at_time": "09:33", "grace_minutes": 30,
+     "executor": "gate_calc",
+     "checklist": "平台自己算池等权 20 日滚动收益（口径：同日历步长两侧都有值、至少 20 只、窗口无缺口），"
+                  "与 -5% 对比。这是影子校验值，与本地 gate_lamp 的结果应一致；不一致时以本地为准并排查差异。"},
     {"code": "pre_market_check", "name": "09:00 盘前全链路自检", "at_time": "09:00",
      "grace_minutes": 25,
      "checklist": "跑全链路自检并重建发布 App。休市只输出「今日休市，自检跳过」，不写表不推送。"
@@ -199,8 +207,17 @@ def main():
     for r in ROUTINES:
         r.setdefault("weekdays", "1,2,3,4,5")
         r.setdefault("status", "active")
+    # v3.10：盯盘清单 = 池里的标的（文件名就是腾讯格式 symbol）
+    watch = []
+    pool_dir = os.path.join(root, "etfdata", "pool_adj")
+    if os.path.isdir(pool_dir):
+        for fn in sorted(os.listdir(pool_dir)):
+            if fn.endswith(".json"):
+                sym = fn[:-5]
+                if sym[:2] in ("sh", "sz") and sym[2:].isdigit():
+                    watch.append({"symbol": sym, "name": ""})
     pack = {"project": project, "make_primary": True, "replace_docs": True,
-            "docs": docs, "routines": ROUTINES}
+            "docs": docs, "routines": ROUTINES, "watchlist": watch}
     out = json.dumps(pack, ensure_ascii=False, indent=1)
     sys.stdout.write(out)
     print(f"\n\n[打包完成] 文件 {len(docs)} 条，{len(out.encode()) / 1024:.0f} KB", file=sys.stderr)

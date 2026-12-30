@@ -9,7 +9,8 @@ AI Group OS · v3.2
 """
 from fastapi import FastAPI, Request, Depends, HTTPException
 from fastapi.responses import HTMLResponse, RedirectResponse, JSONResponse, StreamingResponse
-from sqlalchemy import create_engine, Column, Integer, String, Text, DateTime, ForeignKey, text, Boolean
+from sqlalchemy import (create_engine, Column, Integer, String, Text, DateTime, ForeignKey, text,
+                        Boolean, Float)
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import sessionmaker, Session, relationship
 from datetime import datetime, timedelta
@@ -35,7 +36,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ai as ai_engine
 
 # --------------------------------------------------------------------------- 配置
-APP_VERSION = "v3.9"
+APP_VERSION = "v3.10"
 
 # ---- 派发并发上限：防"点十下发四十次调用"把预算烧穿 ----
 # 同时最多跑几个任务；多出来的排队等前面跑完（不是拒绝，也不是静默丢弃）
@@ -348,11 +349,36 @@ class Routine(Base):
     checklist = Column(Text, default="")               # 这一步到底要做什么（写进任务描述）
     grace_minutes = Column(Integer, default=15)        # 建单后多久没回填算超时
     status = Column(String, default="active")          # active / paused
+    # v3.10：谁来干。空串=外部脚本回填；fetch_daily/gate_calc=平台自己算完直接回填
+    executor = Column(String, default="")
     last_run_date = Column(String, default="")         # 最近一次建单日期 YYYY-MM-DD
     last_status = Column(String, default="")           # ok / fail / timeout
     last_report = Column(Text, default="")
     last_report_at = Column(DateTime, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class Quote(Base):
+    """v3.10：平台自己的行情库。日线一根一行，来源腾讯（前复权）。"""
+    __tablename__ = "quotes"
+    id = Column(Integer, primary_key=True, index=True)
+    symbol = Column(String, index=True)     # sh518880
+    date = Column(String, index=True)       # YYYY-MM-DD
+    open = Column(Float)
+    close = Column(Float)
+    high = Column(Float)
+    low = Column(Float)
+    vol = Column(Float)
+
+
+class WatchItem(Base):
+    """v3.10：盯盘清单。哪些标的进池，是项目包带来的，不由代码写死。"""
+    __tablename__ = "watchlist"
+    id = Column(Integer, primary_key=True, index=True)
+    project_id = Column(Integer, ForeignKey("projects.id"), index=True)
+    symbol = Column(String, index=True)
+    name = Column(String, default="")
+    enabled = Column(Boolean, default=True)
 
 
 class AuditLog(Base):
@@ -730,6 +756,7 @@ REQUIRED_COLUMNS = {
     "users": [("token_version", "INTEGER DEFAULT 0"), ("last_read_at", "DATETIME")],
     "agents": [("provider", "TEXT")],
     "projects": [("webhook_token", "TEXT")],
+    "routines": [("executor", "TEXT")],
     "tasks": [("result", "TEXT"), ("completed_at", "DATETIME"), ("timeout_notified_at", "DATETIME"),
               ("project_id", "INTEGER"), ("routine_id", "INTEGER"), ("run_date", "TEXT")],
     "subtasks": [
@@ -1012,6 +1039,156 @@ def apply_routine_report(db: Session, r: Routine, status: str, summary: str, aso
     return task
 
 
+# --------------------------------------------------------------------------- v3.10 自算内核
+# 这一步是"接管"的关键：平台自己去抓行情、自己算闸门，不再等外面那套脚本回填。
+KLINE_URL = ("https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get"
+             "?param={symbol},day,,,{n},qfq")
+KLINE_UA = {"User-Agent": "Mozilla/5.0 (compatible; ai-group-os/3.10)"}
+GATE_THR = float(os.getenv("GATE_THRESHOLD", "-0.05"))          # 池 20 日跌幅阈值
+GATE_MIN_SYMBOLS = int(os.getenv("GATE_MIN_SYMBOLS", "20"))     # 当日至少多少只有数据才算数
+
+
+def fetch_daily_bars(symbol: str, n: int = 800) -> list:
+    """抓腾讯前复权日线。返回 [[date, open, close, high, low, vol], ...]"""
+    import httpx
+    r = httpx.get(KLINE_URL.format(symbol=symbol, n=n), timeout=30, headers=KLINE_UA)
+    payload = r.json().get("data") or {}
+    d = payload.get(symbol) or {}
+    rows = d.get("qfqday") or d.get("day") or []
+    out = []
+    for x in rows:
+        try:
+            out.append([str(x[0])[:10], float(x[1]), float(x[2]), float(x[3]),
+                        float(x[4]), float(x[5] or 0)])
+        except (TypeError, ValueError, IndexError):
+            continue
+    return out
+
+
+def upsert_quotes(db: Session, symbol: str, rows: list) -> int:
+    if not rows:
+        return 0
+    payload = [{"symbol": symbol, "date": r[0], "open": r[1], "close": r[2],
+                "high": r[3], "low": r[4], "vol": r[5]} for r in rows]
+    if IS_SQLITE:
+        db.execute(text(
+            "INSERT OR REPLACE INTO quotes (symbol, date, open, close, high, low, vol) "
+            "VALUES (:symbol, :date, :open, :close, :high, :low, :vol)"), payload)
+        db.commit()
+    else:
+        for q in payload:
+            db.merge(Quote(**q))
+        db.commit()
+    return len(payload)
+
+
+def compute_pool_gate(db: Session, project_id: int) -> dict:
+    """池等权 20 日滚动收益（口径对齐 gate_lamp：同日历步长两侧都有值、≥20 只、窗口无缺口）。"""
+    syms = [w.symbol for w in db.query(WatchItem).filter(
+        WatchItem.project_id == project_id, WatchItem.enabled == True).all()]   # noqa: E712
+    if not syms:
+        return {"ok": False, "msg": "盯盘清单是空的：项目包里没有 watchlist"}
+    ser: dict = {}
+    for sym, d, c in db.query(Quote.symbol, Quote.date, Quote.close) \
+            .filter(Quote.symbol.in_(syms)).all():
+        if c and c > 0:
+            ser.setdefault(sym, {})[d] = c
+    dates = sorted({d for m in ser.values() for d in m})
+    n = len(dates)
+    if n < 21:
+        return {"ok": False, "msg": f"行情只有 {n} 个交易日，至少要 21 个；先跑一次 fetch_daily"}
+    pm = [None] * n
+    for i in range(1, n):
+        d0, d1 = dates[i - 1], dates[i]
+        rs = []
+        for m in ser.values():
+            a, b = m.get(d0), m.get(d1)
+            if a and b and a > 0 and b > 0:
+                rs.append(b / a - 1)
+        if len(rs) >= GATE_MIN_SYMBOLS:
+            pm[i] = sum(rs) / len(rs)
+    m20 = {}
+    for i in range(19, n):
+        win = pm[i - 19:i + 1]
+        if all(x is not None for x in win):
+            p = 1.0
+            for x in win:
+                p *= (1 + x)
+            m20[dates[i]] = p - 1
+    if not m20:
+        return {"ok": False, "msg": f"{n} 个交易日里没有一天满足『窗口内无缺口且≥{GATE_MIN_SYMBOLS}只有数据』"}
+    idx = [d for d in dates if d in m20]
+    last = idx[-1]
+    cur = m20[last]
+    on_days = [d for d in idx if m20[d] < GATE_THR]
+    return {"ok": True, "date": last, "m20": round(cur * 100, 3), "on": cur < GATE_THR,
+            "last_on": on_days[-1] if on_days else "", "symbols": len(ser),
+            "days": n, "on_days": len(on_days), "threshold": round(GATE_THR * 100, 2)}
+
+
+def run_routine_job(db: Session, r: "Routine"):
+    """平台自己干这一步，返回 (status, report)。"""
+    import time as _t
+    if r.executor == "fetch_daily":
+        items = db.query(WatchItem).filter(WatchItem.project_id == r.project_id,
+                                           WatchItem.enabled == True).all()      # noqa: E712
+        if not items:
+            return "fail", "盯盘清单为空，没东西可抓（项目包要带 watchlist）"
+        ok, bars, bad = 0, 0, []
+        t0 = _t.time()
+        for it in items:
+            try:
+                rows = fetch_daily_bars(it.symbol)
+                if not rows:
+                    raise ValueError("返回空")
+                bars += upsert_quotes(db, it.symbol, rows)
+                ok += 1
+            except Exception as e:
+                bad.append(f"{it.symbol}:{type(e).__name__}")
+        secs = round(_t.time() - t0, 1)
+        msg = f"抓取 {ok}/{len(items)} 只，写入 {bars} 根K线，耗时 {secs}s"
+        if bad:
+            msg += f"；失败 {len(bad)}：" + "，".join(bad[:6])
+        return ("ok" if ok else "fail"), msg
+    if r.executor == "gate_calc":
+        g = compute_pool_gate(db, r.project_id)
+        if not g["ok"]:
+            return "fail", g["msg"]
+        msg = (f"{g['date']} 池20日 {g['m20']:+.2f}%（阈值 {g['threshold']:.0f}%）→ "
+               f"{'亮灯' if g['on'] else '不亮'}；样本 {g['days']} 个交易日 / {g['symbols']} 只"
+               f"；历史亮灯 {g['on_days']} 天" + (f"，最近 {g['last_on']}" if g["last_on"] else ""))
+        return "ok", msg
+    return "fail", f"未知执行器：{r.executor}"
+
+
+def execute_routine_sync(rid: int) -> str:
+    """后台线程里跑。跑完自己回填，和前端的回填接口共用一条收单逻辑。"""
+    db = SessionLocal()
+    try:
+        r = db.query(Routine).filter(Routine.id == rid).first()
+        if not r or not r.executor:
+            return ""
+        try:
+            st, rep = run_routine_job(db, r)
+        except Exception as e:
+            st, rep = "fail", f"{type(e).__name__}: {e}"
+        apply_routine_report(db, r, st, f"[平台自算] {rep}")
+        return st
+    finally:
+        db.close()
+
+
+async def _exec_routine_async(rid: int):
+    try:
+        st = await asyncio.to_thread(execute_routine_sync, rid)
+        if st:
+            print(f"⚙️  例程 #{rid} 平台自执行：{st}")
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        print(f"⚠️  例程 #{rid} 自执行异常：{e}", file=sys.stderr)
+
+
 def sweep_routines(db: Session) -> int:
     """到点建了单、过了宽限还没回填 → 写一条提醒（同一条只提醒一次）。"""
     now = now_bj()
@@ -1036,10 +1213,12 @@ def sweep_routines(db: Session) -> int:
     return n
 
 
-def routine_tick() -> int:
-    """后台每 ROUTINE_TICK_SEC 秒跑一次：补建到点的单 + 查未回填。"""
+def routine_tick():
+    """后台每 ROUTINE_TICK_SEC 秒跑一次：补建到点的单 + 挑出平台自己该算的 + 查未回填。
+    返回 (建单数, 需要自执行执行的例程 id 列表)。"""
     db = SessionLocal()
     created = 0
+    exec_ids = []
     try:
         now = now_bj()
         for r in _due_routines(db, now):
@@ -1051,11 +1230,13 @@ def routine_tick() -> int:
                 continue
             create_task_for_routine(db, r, now)
             created += 1
+            if (r.executor or "").strip():
+                exec_ids.append(r.id)
         sweep_routines(db)
-        return created
+        return created, exec_ids
     except Exception as e:
         print(f"⚠️  例程扫描异常：{type(e).__name__}: {e}", file=sys.stderr)
-        return created
+        return created, exec_ids
     finally:
         db.close()
 
@@ -1063,9 +1244,11 @@ def routine_tick() -> int:
 async def routine_loop():
     while True:
         try:
-            n = await asyncio.to_thread(routine_tick)
+            n, exec_ids = await asyncio.to_thread(routine_tick)
             if n:
                 print(f"🗓️  例程：本次建单 {n} 条")
+            for rid in exec_ids:                 # v3.10：平台自己算的那些，建单后立刻开跑
+                asyncio.create_task(_exec_routine_async(rid))
         except asyncio.CancelledError:
             raise
         except Exception as e:
@@ -1193,6 +1376,8 @@ async def healthz(db: Session = Depends(get_db)):
         "tasks": db.query(Task).count(),
         "subtasks": db.query(SubTask).count(),
         "projects": db.query(Project).count(),
+        "watchlist": db.query(WatchItem).count(),
+        "quotes": db.query(Quote).count(),
         "routines": db.query(Routine).count(),
         "project_docs": db.query(ProjectDoc).count(),
         "primary_project": (_primary_project(db).name if _primary_project(db) else ""),
@@ -2940,8 +3125,24 @@ def import_project_payload(db: Session, payload: dict):
         except (TypeError, ValueError):
             obj.grace_minutes = 15
         obj.status = rt.get("status") or "active"
+        obj.executor = (rt.get("executor") or "")[:20]     # v3.10：空=外部脚本回填
         db.flush()
         rn += 1
+
+    # v3.10：盯盘清单随项目包进来
+    wl = payload.get("watchlist")
+    if wl is not None:
+        db.query(WatchItem).filter(WatchItem.project_id == p.id).delete(synchronize_session=False)
+        for it in wl:
+            if not isinstance(it, dict) or not (it.get("symbol") or "").strip():
+                if isinstance(it, str) and it.strip():
+                    it = {"symbol": it.strip()}
+                else:
+                    continue
+            db.add(WatchItem(project_id=p.id,
+                             symbol=it["symbol"].strip()[:16],
+                             name=(it.get("name") or "")[:40],
+                             enabled=bool(it.get("enabled", True))))
     _ensure_project_token(db, p)
     db.commit()
     return p, n, rn
@@ -3135,7 +3336,8 @@ def routines_page(request: Request, db: Session = Depends(get_db)):
         body_rows += (
             f'<tr><td style="white-space:nowrap">{esc(r.at_time)}</td>'
             f'<td>{esc(r.name)}<div class="muted" style="font-size:12px">'
-            f'{esc(proj.name) if proj else "—"} · {esc(r.code)}</div></td>'
+            f'{esc(proj.name) if proj else "—"} · {esc(r.code)}'
+            f'{(" · <b>平台自算</b>" if (r.executor or "").strip() else " · 等外部回填")}</div></td>'
             f'<td><span class="badge" style="background:{color}">{esc(text)}</span></td>'
             f'<td class="muted" style="font-size:12px">{esc(last)}</td><td>{ops}</td></tr>'
         )
@@ -3164,8 +3366,8 @@ def routines_page(request: Request, db: Session = Depends(get_db)):
         notice = f'<div class="notice ok">{esc(q.get("ok"))}</div>'
     body = (
         f'<h2>例程</h2>'
-        f'<p class="muted">平台接管的是「调度与账目」：到点自动建单、没回填就提醒、回填后记结果。'
-        f'真正跑脚本的仍是你原来那套环境。北京时间 {now.strftime("%Y-%m-%d %H:%M")}，'
+        f'<p class="muted">到点自动建单。标「平台自算」的例程由平台自己抓行情、算完直接回填；'
+        f'标「等外部回填」的仍由你原来那套环境跑完回填。北京时间 {now.strftime("%Y-%m-%d %H:%M")}，'
         f'今天已完成 {done}/{len(rows)}。</p>'
         f'{notice}<div class="card"><table>'
         f'<tr><th>时间</th><th>作业</th><th>今日状态</th><th>最近回填</th><th>操作</th></tr>'
@@ -3190,7 +3392,8 @@ def routine_toggle(rid: int, request: Request, db: Session = Depends(get_db)):
 
 
 @app.post("/routines/{rid}/run")
-def routine_run(rid: int, request: Request, db: Session = Depends(get_db)):
+async def routine_run(rid: int, request: Request, bg: BackgroundTasks,
+                      db: Session = Depends(get_db)):
     me = get_user_optional(request, db)
     if not is_admin(me):
         return RedirectResponse("/login", status_code=303)
@@ -3203,7 +3406,11 @@ def routine_run(rid: int, request: Request, db: Session = Depends(get_db)):
     t = create_task_for_routine(db, r)
     audit(db, me, "手动建单", "routine", r.id, f"{r.name} → 任务 #{t.id}", request)
     db.commit()
-    return RedirectResponse(f"/routines?ok={r.name} 已建单，任务 #{t.id}", status_code=303)
+    rid_exec = r.executor or ""
+    if rid_exec:
+        bg.add_task(execute_routine_sync, r.id)   # v3.10：自算例程建单即跑
+    tip = "，平台正在自算" if rid_exec else "，等外部脚本回填"
+    return RedirectResponse(f"/routines?ok={r.name} 已建单，任务 #{t.id}{tip}", status_code=303)
 
 
 @app.post("/routines/{rid}/skip")
@@ -3219,6 +3426,21 @@ def routine_skip(rid: int, request: Request, db: Session = Depends(get_db)):
     audit(db, me, "跳过例程", "routine", r.id, f"{r.name} 今日跳过", request)
     db.commit()
     return RedirectResponse(f"/routines?ok={r.name} 今日已标记跳过", status_code=303)
+
+
+@app.get("/api/routines")
+def api_routines(request: Request, db: Session = Depends(get_db)):
+    """只读状态接口：手机上想看一眼今天各步跑成什么样，不用翻页面。"""
+    me = get_user_optional(request, db)
+    if not me:
+        return JSONResponse({"ok": False, "error": "请先登录"}, status_code=401)
+    rows = db.query(Routine).order_by(Routine.at_time).all()
+    return JSONResponse({"ok": True, "routines": [{
+        "id": r.id, "code": r.code, "name": r.name, "at_time": r.at_time,
+        "executor": r.executor or "", "status": r.last_status or "",
+        "run_date": r.last_run_date or "", "report": r.last_report or "",
+        "report_at": r.last_report_at.isoformat() if r.last_report_at else "",
+    } for r in rows]})
 
 
 @app.post("/api/routines/{code}/report")

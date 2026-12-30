@@ -628,8 +628,38 @@ def main():
     r = httpx.get(f"{base}/routines", timeout=20, follow_redirects=False)
     check("匿名访问例程页跳登录", r.status_code == 303, r.status_code)
 
+    # ---------- v3.10 自算内核 ----------
+    print("[18] 自算内核（盯盘清单 / 平台自算标识）")
+    pack_c = {"project": {"code": "acc-main", "name": "验收主线项目",
+                          "brief": "这是验收用项目背景。", "rules": "纪律一：先写台账再返回数据。"},
+              "watchlist": [{"symbol": "sh510050", "name": "上证50ETF"},
+                            {"symbol": "sh510300", "name": "沪深300ETF"}],
+              "routines": [
+                  {"code": "acc_fetch", "name": "验收抓日线", "at_time": "09:35",
+                   "checklist": "抓全部标的日线", "executor": "fetch_daily", "grace_minutes": 30},
+                  {"code": "acc_gate", "name": "验收池闸门", "at_time": "09:40",
+                   "checklist": "算池等权20日", "executor": "gate_calc", "grace_minutes": 30},
+                  {"code": "acc_ext", "name": "验收外部例程", "at_time": "09:45",
+                   "checklist": "外部脚本跑", "executor": "", "grace_minutes": 30},
+              ],
+              "replace_docs": False}
+    r = upload(pack_c)
+    check("带清单与例程的包导入成功", r.status_code == 303, r.status_code)
+    hz = admin.get("/healthz").json()
+    check("healthz 报盯盘清单条数", hz.get("watchlist") == 2, hz.get("watchlist"))
+    check("healthz 报行情条数（初始 0）", hz.get("quotes") == 0, hz.get("quotes"))
+    r = admin.get("/routines")
+    check("例程页标出「平台自算」", "平台自算" in r.text)
+    check("例程页标出「等外部回填」", "等外部回填" in r.text)
+    check("自算例程名随包更新（三条）",
+          "验收抓日线" in r.text and "验收池闸门" in r.text and "验收外部例程" in r.text)
+    upload({"project": {"code": "acc-main", "name": "验收主线项目"}, "replace_docs": False})
+    hz = admin.get("/healthz").json()
+    check("不带 watchlist 的包不会清空已有清单", hz.get("watchlist") == 2, hz.get("watchlist"))
+    check("重导后例程仍在（同名覆盖不丢）", "验收抓日线" in admin.get("/routines").text)
+
     # ---------- 清理 ----------
-    print("[18] 清理与退出")
+    print("[19] 清理与退出")
     r = admin.post(f"/tasks/{task_id}/delete")
     check("删除任务成功", r.status_code == 303 and "ok=" in r.headers.get("location", ""), r.status_code)
     admin.post(f"/tasks/{rid}/delete")
