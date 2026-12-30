@@ -57,6 +57,28 @@ def main():
     loc = r.headers.get("location", "")
     check("连通测试通过", r.status_code == 303 and "ok=" in loc, loc[:100])
 
+    # v3.4：引擎从 8 家扩到 18 家，新增的必须真的出现在页面上（而不是只写了字典）
+    r = c.get("/admin/providers")
+    check("引擎页显示总数 17 家", "共 <b>17</b> 家引擎" in r.text)
+    for disp in ["智谱 GLM", "腾讯混元", "讯飞星火", "MiniMax", "硅基流动", "Groq", "Mistral", "Grok (xAI)"]:
+        check(f"新增引擎可见：{disp}", disp in r.text)
+    check("已停服厂商不上架（零一万物）", "零一万物" not in r.text)
+    check("自建/兼容 OpenAI 槽位可见", "自建/兼容 OpenAI" in r.text)
+
+    # 新增引擎端到端：不是只写进字典，真点一次连通测试（GLM_API_KEY 指到假端点）
+    r = c.post("/admin/providers/glm/test", follow_redirects=True)
+    check("新增引擎连通（智谱 GLM 真调一次）",
+          "智谱 GLM 连通正常" in r.text, r.text[:120].replace("\n", " "))
+
+    # 自建槽位端到端：只用环境变量指到假端点，不改一行代码
+    r = c.post("/admin/providers/custom/test", follow_redirects=True)
+    check("自建端点连通（CUSTOM_BASE_URL 指到假端点）",
+          "自建/兼容 OpenAI 连通正常" in r.text, r.text[:120].replace("\n", " "))
+
+    r = c.get("/healthz")
+    check("healthz 报 17 家引擎", r.json().get("ai_engines") == 17, r.json().get("ai_engines"))
+    check("healthz 列出已配置引擎", "kimi" in r.json().get("ai_configured", []), r.json().get("ai_configured"))
+
     print("[B] 派发 → 真实调用 → 产出落库")
     stamp = str(int(time.time()))
     r = c.post("/tasks/create", data={"title": f"AI 链路验收 {stamp}",

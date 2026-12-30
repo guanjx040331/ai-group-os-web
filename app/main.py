@@ -31,7 +31,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ai as ai_engine
 
 # --------------------------------------------------------------------------- 配置
-APP_VERSION = "v3.3"
+APP_VERSION = "v3.4"
 
 # ---- 派发并发上限：防"点十下发四十次调用"把预算烧穿 ----
 # 同时最多跑几个任务；多出来的排队等前面跑完（不是拒绝，也不是静默丢弃）
@@ -661,6 +661,8 @@ async def healthz(db: Session = Depends(get_db)):
         "users": db.query(User).count(),
         "tasks": db.query(Task).count(),
         "subtasks": db.query(SubTask).count(),
+        "ai_engines": len(ai_engine.SPECS),
+        "ai_configured": ai_engine.any_configured(),
     }
 
 
@@ -1212,7 +1214,7 @@ def pipeline_blockers(db: Session, task: Task):
         return []
     if ai_engine.any_configured():
         return []
-    return ["全部 AI 引擎都未配置（" + " / ".join(ai_engine.SPECS[n]["key_env"] for n in ai_engine.SPECS) + "）"]
+    return [f"全部 {len(ai_engine.SPECS)} 家 AI 引擎都未配置（任配一家即可，如 KIMI_API_KEY / DOUBAO_API_KEY / DEEPSEEK_API_KEY）"]
 
 
 def _user(db: Session, user_id):
@@ -1628,7 +1630,9 @@ async def admin_providers(request: Request, db: Session = Depends(get_db)):
     if gate:
         return gate
     rows = ""
-    for name in ai_engine.SPECS:
+    # 已配置的排前面，免得 18 家里找自己配的那家要翻页
+    order = sorted(ai_engine.SPECS, key=lambda n: (not ai_engine.configured(n), n))
+    for name in order:
         st = ai_engine.status_of(name)
         ok = st["configured"]
         badge = ('<span class="badge" style="background:#27ae60">已配置</span>' if ok
@@ -1638,7 +1642,9 @@ async def admin_providers(request: Request, db: Session = Depends(get_db)):
           <td><strong>{esc(st['display'])}</strong><br><span class="muted">{esc(st['name'])}</span></td>
           <td>{badge}<br><span class="muted">{esc(st['key_env'])}</span><br>
               <span class="muted">{esc(st['key_hint'])}</span></td>
-          <td><span class="muted">{esc(st['model'])}</span></td>
+          <td><span class="muted">{esc(st['model'])}</span>
+              {('<br><span class="muted">' + esc(st['model_hint']) + '</span>') if st.get('model_hint') and not ok else ''}
+              <br><span class="muted">覆盖：{esc(st['name']).upper()}_MODEL</span></td>
           <td><span class="muted" style="word-break:break-all">{esc(st['base'])}</span><br>
               <span class="muted">{esc(st['strengths'])}</span></td>
           <td>
@@ -1681,9 +1687,15 @@ async def admin_providers(request: Request, db: Session = Depends(get_db)):
       <thead><tr><th>引擎</th><th>密钥</th><th>模型</th><th>接口</th><th>操作</th></tr></thead>
       <tbody>{rows}</tbody>
     </table>
-    <p class="muted" style="margin-top:14px">Railway → Variables 里加：<code>DEEPSEEK_API_KEY</code>、<code>DOUBAO_API_KEY</code>、<code>KIMI_API_KEY</code> 等；
+    <p class="muted" style="margin-top:14px">各家默认模型名会随厂商下线而失效（例：星火 generalv3.5、Grok grok-2、Gemini 1.5 均已停服）。
+      调用报 4xx 说模型不存在时，用 <code>名字_MODEL</code> 换成你账号里可用的模型名即可，不用改代码。</p>
+    <p class="muted">Railway → Variables 里加：<code>DEEPSEEK_API_KEY</code>、<code>DOUBAO_API_KEY</code>、<code>KIMI_API_KEY</code> 等；
     豆包还需要把 Ark 控制台的推理接入点 ID 设到 <code>DOUBAO_MODEL</code>。改完 Railway 会重启一次，密钥即生效。</p>
     """
+    total, live = len(ai_engine.SPECS), len(ai_engine.any_configured())
+    body = (f'<p class="muted">共 <b>{total}</b> 家引擎，已配置 <b>{live}</b> 家。'
+            f'配了几家就能用几家；一个都没配时派发只建子任务、不自动调 AI。'
+            f'密钥只从环境变量读，不入库、不落盘。</p>') + body
     return render("AI 引擎", body, me, notice_from(request), "/admin/providers")
 
 

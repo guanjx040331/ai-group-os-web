@@ -1,5 +1,5 @@
 """
-AI 引擎适配层（v3.2）
+AI 引擎适配层（v3.4）
 
 设计取舍（与"把 8 家 key 存进数据库"的常见做法不同）：
 - **密钥只从环境变量读，绝不入库、绝不落盘**。库是随 Volume 持久化的 SQLite，
@@ -21,20 +21,24 @@ class AIError(Exception):
 
 
 SPECS = {
+    # ---------------- 原有 8 家 ----------------
     "kimi": {
         "display": "Kimi",
         "kind": "openai",
         "base": "https://api.moonshot.cn/v1",
-        "model": "moonshot-v1-8k",
+        "model": "kimi-k2.6",
         "key_env": "KIMI_API_KEY",
-        "strengths": "长文本、技术文档",
+        "strengths": "长文本、技术文档、Coding",
     },
     "doubao": {
         "display": "豆包",
         "kind": "openai",
         "base": "https://ark.cn-beijing.volces.com/api/v3",
-        "model": "doubao-pro-32k",
+        # Ark 必须填自己的推理接入点 ID（ep-xxx）或用账号可用的模型 ID
+        "model": "",
         "key_env": "DOUBAO_API_KEY",
+        "needs_model": True,
+        "model_hint": "DOUBAO_MODEL=ep-xxxxxxxx（Ark 控制台「推理接入点」ID）",
         "strengths": "项目管理、中文表达",
     },
     "deepseek": {
@@ -49,13 +53,14 @@ SPECS = {
         "display": "ChatGPT",
         "kind": "openai",
         "base": "https://api.openai.com/v1",
-        "model": "gpt-4o-mini",
+        "model": "gpt-5-mini",
         "key_env": "OPENAI_API_KEY",
         "strengths": "通用对话、文档",
     },
     "qwen": {
         "display": "通义千问",
         "kind": "openai",
+        # 新版百炼按工作空间给地址：QWEN_BASE_URL=https://<workspace>.cn-beijing.maas.aliyuncs.com/compatible-mode/v1
         "base": "https://dashscope.aliyuncs.com/compatible-mode/v1",
         "model": "qwen-turbo",
         "key_env": "QWEN_API_KEY",
@@ -63,32 +68,118 @@ SPECS = {
     },
     "wenxin": {
         "display": "文心一言",
-        "kind": "wenxin",
-        "base": "https://aip.baidubce.com/rpc/2.0/ai_custom/v1/wenxinworkshop/chat",
-        "model": "ernie-bot-turbo",
-        "key_env": "WENXIN_ACCESS_TOKEN",
+        # 旧的 access_token 流程已废弃，改走千帆 v2 的 OpenAI 兼容接口（Bearer API Key）
+        "kind": "openai",
+        "base": "https://qianfan.baidubce.com/v2",
+        "model": "ernie-speed-128k",
+        "key_env": "WENXIN_API_KEY",
         "strengths": "中文理解、知识问答",
     },
     "claude": {
         "display": "Claude",
         "kind": "claude",
         "base": "https://api.anthropic.com/v1",
-        "model": "claude-3-5-haiku-20241022",
+        "model": "claude-haiku-5-5",
         "key_env": "CLAUDE_API_KEY",
         "strengths": "代码审查、长文推理",
     },
     "gemini": {
         "display": "Gemini",
-        "kind": "gemini",
-        "base": "https://generativelanguage.googleapis.com/v1beta",
-        "model": "gemini-1.5-flash",
+        # 走 OpenAI 兼容层，避免原生 generateContent 对 Gemini 3 的额外参数要求
+        "kind": "openai",
+        "base": "https://generativelanguage.googleapis.com/v1beta/openai",
+        "model": "gemini-3.5-flash-lite",
         "key_env": "GEMINI_API_KEY",
         "strengths": "多模态、快速问答",
     },
+    # ---------------- v3.4 新增：国内 ----------------
+    "glm": {
+        "display": "智谱 GLM",
+        "kind": "openai",
+        "base": "https://open.bigmodel.cn/api/paas/v4",
+        "model": "glm-4.7-flash",          # 免费档；要更强可 GLM_MODEL=glm-5.3-flash
+        "key_env": "GLM_API_KEY",
+        "strengths": "中文写作、工具调用",
+    },
+    "hunyuan": {
+        "display": "腾讯混元",
+        # 原 api.hunyuan.cloud.tencent.com 已迁 TokenHub，新账号只能走这里
+        "kind": "openai",
+        "base": "https://tokenhub.tencentmaas.com/v1",
+        "model": "hy4-flash",
+        "key_env": "HUNYUAN_API_KEY",
+        "strengths": "中文理解、内容生成",
+    },
+    "spark": {
+        "display": "讯飞星火",
+        "kind": "openai",
+        "base": "https://spark-api-open.xf-yun.com/agent/v1",
+        "model": "spark-x",
+        "key_env": "SPARK_API_KEY",
+        "strengths": "中文问答、教育场景",
+    },
+    "minimax": {
+        "display": "MiniMax",
+        "kind": "openai",
+        "base": "https://api.minimax.cn/v1",
+        "model": "MiniMax-M3",
+        "key_env": "MINIMAX_API_KEY",
+        "strengths": "超长上下文、角色扮演",
+    },
+    "siliconflow": {
+        "display": "硅基流动",
+        "kind": "openai",
+        "base": "https://api.siliconflow.cn/v1",
+        "model": "deepseek-ai/DeepSeek-V4-Flash",
+        "key_env": "SILICONFLOW_API_KEY",
+        "strengths": "一个 key 用多种开源模型",
+    },
+    # ---------------- v3.4 新增：海外 ----------------
+    "groq": {
+        "display": "Groq",
+        "kind": "openai",
+        "base": "https://api.groq.com/openai/v1",
+        "model": "openai/gpt-oss-120b",
+        "key_env": "GROQ_API_KEY",
+        "strengths": "极高速推理、批量任务",
+    },
+    "mistral": {
+        "display": "Mistral",
+        "kind": "openai",
+        "base": "https://api.mistral.ai/v1",
+        "model": "mistral-small-latest",
+        "key_env": "MISTRAL_API_KEY",
+        "strengths": "轻量、代码与摘要",
+    },
+    "xai": {
+        "display": "Grok (xAI)",
+        "kind": "openai",
+        "base": "https://api.x.ai/v1",
+        "model": "grok-4.7",
+        "key_env": "XAI_API_KEY",
+        "strengths": "推理、实时信息",
+    },
+    # ---------------- v3.4 新增：自建/任意兼容端点 ----------------
+    # 不写死厂商：填 CUSTOM_BASE_URL + CUSTOM_API_KEY + CUSTOM_MODEL 就能把任何
+    # OpenAI 兼容服务（自建网关、公司内网、Ollama、代理）接进来，不用改代码。
+    "custom": {
+        "display": "自建/兼容 OpenAI",
+        "kind": "openai",
+        "base": "",
+        "model": "",
+        "key_env": "CUSTOM_API_KEY",
+        "strengths": "任意 OpenAI 兼容端点（自建网关 / 内网 / 本地 Ollama / 代理）",
+        "custom": True,
+        "needs_model": True,
+        "model_hint": "CUSTOM_MODEL=模型名",
+    },
 }
-
+# 已下线/停服的引擎不上架：零一万物开放平台 2026-09-03 起停止 API 调用，故未收录。
 # 回退顺序：指定引擎没配密钥时，按这个顺序找第一个能用的，绝不静默换人（会记流水）
-FALLBACK_ORDER = ["deepseek", "kimi", "doubao", "qwen", "openai", "claude", "gemini", "wenxin"]
+FALLBACK_ORDER = ["deepseek", "kimi", "doubao", "qwen", "openai", "claude", "gemini", "wenxin",
+                  # v3.4 新增的排后面：不影响现有「配了谁先用谁」的既有行为
+                  "glm", "hunyuan", "siliconflow", "spark", "minimax",
+                  "groq", "mistral", "xai", "custom"]
 
 ROLE_DEFAULT_PROVIDER = {
     "product_manager": "kimi",
@@ -110,12 +201,19 @@ def base_url(name: str) -> str:
     s = spec(name)
     per_provider = (os.getenv(f"{(name or '').upper()}_BASE_URL") or "").strip()
     override = (os.getenv("AI_BASE_URL_OVERRIDE") or "").strip()
-    return (per_provider or override or s["base"]).rstrip("/")
+    base = (per_provider or override or s["base"]).strip()
+    if not base:
+        raise AIError(f"{s['display']} 未配置 {name.upper()}_BASE_URL（自建端点必须自己填地址）")
+    return base.rstrip("/")
 
 
 def model_name(name: str) -> str:
     s = spec(name)
-    return (os.getenv(f"{(name or '').upper()}_MODEL") or "").strip() or s["model"]
+    env_model = (os.getenv(f"{(name or '').upper()}_MODEL") or "").strip()
+    model = env_model or (s["model"] or "").strip()
+    if not model:
+        raise AIError(f"{s['display']} 未配置 {name.upper()}_MODEL（自建端点必须自己填模型名）")
+    return model
 
 
 def api_key(name: str) -> str:
@@ -124,8 +222,16 @@ def api_key(name: str) -> str:
 
 
 def configured(name: str) -> bool:
+    """「配好」= 密钥在、地址有效、该填模型名的填了。半配不算配。"""
     try:
-        return bool(api_key(name))
+        if not api_key(name):
+            return False
+        s = spec(name)
+        if s.get("custom"):
+            return base_url(name).startswith("http") and bool(model_name(name))
+        if s.get("needs_model"):
+            return bool(model_name(name))
+        return True
     except AIError:
         return False
 
@@ -148,15 +254,21 @@ def status_of(name: str) -> dict:
     """给管理页用：不泄露密钥，只报有没有、多长。"""
     s = spec(name)
     key = api_key(name)
+    try:
+        model, base = model_name(name), base_url(name)
+    except AIError as e:                  # 自建槽位没填地址/模型时，页面要照常能打开
+        model, base = "-", f"（{e}）"
     return {
         "name": name,
         "display": s["display"],
-        "configured": bool(key),
+        "configured": bool(key) and base.startswith("http"),
         "key_env": s["key_env"],
         "key_hint": f"已配置（{len(key)} 字符）" if key else "未配置",
-        "model": model_name(name),
-        "base": base_url(name),
+        "model": model,
+        "base": base,
         "strengths": s["strengths"],
+        "custom": bool(s.get("custom")),
+        "model_hint": s.get("model_hint", ""),
     }
 
 
@@ -195,7 +307,8 @@ async def chat(name: str, prompt: str, system: str = "你是一个严谨的软�
             if kind == "claude":
                 r = await client.post(
                     f"{base}/messages",
-                    headers={"x-api-key": key, "anthropic-version": "2023-06-01"},
+                    headers={"x-api-key": key,
+                             "anthropic-version": (os.getenv("CLAUDE_API_VERSION") or "2023-06-01").strip()},
                     json={"model": model, "max_tokens": 4096, "system": system,
                           "messages": [{"role": "user", "content": prompt}]},
                 )
