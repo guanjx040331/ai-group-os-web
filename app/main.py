@@ -25,8 +25,6 @@ pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 SECRET_KEY = os.getenv("JWT_SECRET", "your-secret-key-here")
 ALGORITHM = "HS256"
 
-# 创建数据库表
-Base.metadata.create_all(bind=engine)
 
 # FastAPI 应用
 app = FastAPI(title="AI Group OS")
@@ -636,3 +634,39 @@ async def logout():
 if __name__ == "__main__":
     import uvicorn
     uvicorn.run(app, host="0.0.0.0", port=8000)
+
+
+@app.on_event("startup")
+def startup_event():
+    Base.metadata.create_all(bind=engine)
+    db = SessionLocal()
+    try:
+        # 创建默认管理员用户
+        admin = db.query(User).filter(User.username == "admin").first()
+        if not admin:
+            admin = User(
+                username="admin",
+                hashed_password=get_password_hash("admin123"),
+                role="admin"
+            )
+            db.add(admin)
+            db.commit()
+            print("Created default admin user: admin/admin123")
+        
+        # 创建默认 AI 员工
+        agents = [
+            {"name": "产品经理", "role": "product_manager", "capabilities": "需求分析、用户调研、PRD撰写"},
+            {"name": "架构师", "role": "architect", "capabilities": "系统设计、技术选型、架构评审"},
+            {"name": "开发工程师", "role": "developer", "capabilities": "代码实现、单元测试、Bug修复"},
+            {"name": "测试工程师", "role": "tester", "capabilities": "测试用例、集成测试、质量报告"}
+        ]
+        
+        for agent_data in agents:
+            existing = db.query(Agent).filter(Agent.role == agent_data["role"]).first()
+            if not existing:
+                agent = Agent(**agent_data)
+                db.add(agent)
+                db.commit()
+                print(f"Created agent: {agent_data['name']}")
+    finally:
+        db.close()
