@@ -8,7 +8,7 @@ AI Group OS · v3.2
 新列：agents.provider（引擎键），由启动幂等迁移补齐，旧库直接沿用。
 """
 from fastapi import FastAPI, Request, Depends, HTTPException
-from fastapi.responses import HTMLResponse, RedirectResponse, JSONResponse
+from fastapi.responses import HTMLResponse, RedirectResponse, JSONResponse, StreamingResponse
 from sqlalchemy import create_engine, Column, Integer, String, Text, DateTime, ForeignKey, text
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import sessionmaker, Session, relationship
@@ -17,6 +17,9 @@ from typing import Optional
 from html import escape as esc
 from contextlib import asynccontextmanager
 import asyncio
+import csv
+import io
+import json
 import os
 import secrets
 import sys
@@ -31,7 +34,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ai as ai_engine
 
 # --------------------------------------------------------------------------- 配置
-APP_VERSION = "v3.4.2"
+APP_VERSION = "v3.5"
 
 # ---- 派发并发上限：防"点十下发四十次调用"把预算烧穿 ----
 # 同时最多跑几个任务；多出来的排队等前面跑完（不是拒绝，也不是静默丢弃）
@@ -204,6 +207,8 @@ class User(Base):
     created_at = Column(DateTime, default=datetime.utcnow)
     # v3.1：会话版本号。改密/重置密码时 +1，旧 token 立即失效
     token_version = Column(Integer, default=0)
+    # v3.5：上次把消息标为已读的时间（未读数 = created_at 晚于它的条数）；旧库由启动迁移补齐
+    last_read_at = Column(DateTime, nullable=True)
     tasks = relationship("Task", back_populates="creator")
 
 
@@ -267,6 +272,20 @@ class Message(Base):
     receiver_id = Column(Integer, ForeignKey("agents.id"), nullable=True)
     task_id = Column(Integer, ForeignKey("tasks.id"), nullable=True)
     subtask_id = Column(Integer, ForeignKey("subtasks.id"), nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class AuditLog(Base):
+    """v3.5：操作日志。谁在什么时候对什么做了什么，独立于消息流水（消息面向业务、审计面向追责）。"""
+    __tablename__ = "audit_logs"
+    id = Column(Integer, primary_key=True, index=True)
+    actor_id = Column(Integer, nullable=True)
+    actor_name = Column(String, default="")
+    action = Column(String, index=True)       # 登录 / 创建任务 / 删除任务 / 派发 / 导出 ...
+    target_type = Column(String, default="")  # task / user / agent / export
+    target_id = Column(Integer, nullable=True)
+    detail = Column(Text, default="")
+    ip = Column(String, default="")
     created_at = Column(DateTime, default=datetime.utcnow)
 
 
@@ -408,6 +427,51 @@ def log_message(db: Session, mtype: str, content: str, user: Optional[User] = No
                    task_id=task_id, subtask_id=subtask_id))
 
 
+# ---- v3.5 操作日志：只增不改，不提供任何删除入口 ----
+def audit(db: Session, actor: Optional[User], action: str, target_type: str = "",
+          target_id: Optional[int] = None, detail: str = "", request: Optional[Request] = None):
+    """记一条操作日志。调用方负责 commit；这里只 add，避免与业务事务互相干扰。"""
+    ip = ""
+    if request is not None:
+        ip = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip() \
+             or (request.client.host if request.client else "")
+    db.add(AuditLog(actor_id=actor.id if actor else None,
+                    actor_name=actor.username if actor else "(未登录)",
+                    action=action, target_type=target_type, target_id=target_id,
+                    detail=(detail or "")[:1000], ip=ip[:60]))
+
+
+# ---- v3.5 消息分组：把 19 种 message_type 归成 5 组，避免页面上堆一长串按钮 ----
+MSG_GROUPS = [
+    ("", "全部", ()),
+    ("ai", "AI 执行", ("AI 呼叫", "AI 产出", "AI 失败", "AI 待配置", "AI 补跑", "AI 测试")),
+    ("task", "任务", ("任务创建", "任务派发", "任务完成", "任务重置", "任务删除")),
+    ("step", "步骤", ("子任务开始", "子任务完成", "子任务失败", "子任务重试")),
+    ("secure", "账号与安全", ("账号注册", "安全", "安全告警", "引擎绑定")),
+]
+MSG_GROUP_MAP = {key: types for key, _label, types in MSG_GROUPS if key}
+
+
+def visible_messages_query(db: Session, user: User):
+    """当前用户有权看到的全部消息（管理员看全部，成员看自己的 + 自己任务下的）。"""
+    q = db.query(Message)
+    if not is_admin(user):
+        q = q.filter((Message.sender_id == user.id) | (Message.task_id.in_(
+            db.query(Task.id).filter(Task.created_by == user.id)
+        )))
+    return q
+
+
+def unread_count(db: Session, user: Optional[User]) -> int:
+    """未读数 = 可见消息里 created_at 晚于 last_read_at 的条数。"""
+    if not user:
+        return 0
+    q = visible_messages_query(db, user)
+    if user.last_read_at:
+        q = q.filter(Message.created_at > user.last_read_at)
+    return q.count()
+
+
 def goto_login() -> RedirectResponse:
     return RedirectResponse(url="/login", status_code=303)
 
@@ -435,6 +499,7 @@ BASE_CSS = """
     .nav { background: #2c3e50; padding: 12px 20px; display: flex; gap: 18px; flex-wrap: wrap; }
     .nav a { color: #fff; font-weight: 500; padding: 4px 2px; }
     .nav a:hover, .nav a.active { color: #3498db; }
+    .nav-dot { display: inline-block; margin-left: 5px; min-width: 17px; padding: 0 5px; height: 17px; line-height: 17px; text-align: center; background: #e74c3c; color: #fff; border-radius: 9px; font-size: 11px; font-weight: 700; vertical-align: top; }
     .container { max-width: 820px; margin: 26px auto 60px; padding: 0 18px; }
     .card { background: #fff; border-radius: 15px; padding: 26px; margin-bottom: 18px; box-shadow: 0 2px 10px rgba(0,0,0,.08); }
     .card h2, .card h3 { color: #2c3e50; margin-bottom: 14px; }
@@ -455,6 +520,12 @@ BASE_CSS = """
     .stat span { color: #888; font-size: .85em; }
     .list-item { background: #fff; border-radius: 15px; padding: 22px; margin-bottom: 16px; box-shadow: 0 2px 10px rgba(0,0,0,.08); }
     .list-item h3 { color: #2c3e50; font-size: 1.15em; margin-bottom: 10px; }
+    .list-item.unread { border-left: 4px solid #e74c3c; }
+    .audit-row { border-bottom: 1px solid #eef1f6; padding: 12px 0; font-size: .95em; }
+    .audit-row:last-child { border-bottom: none; }
+    .audit-row .who { color: #667eea; font-weight: 600; }
+    .audit-row .act { color: #2c3e50; font-weight: 600; }
+    .audit-row .when { color: #aaa; font-size: .85em; }
     .meta { color: #999; font-size: .88em; display: flex; gap: 16px; flex-wrap: wrap; margin: 10px 0; }
     .subtask { background: #f8f9fa; border-left: 4px solid #667eea; border-radius: 0 10px 10px 0; padding: 18px; margin-bottom: 14px; }
     .subtask h4 { color: #2c3e50; margin-bottom: 8px; }
@@ -499,7 +570,8 @@ __BODY__
 NAV_ITEMS = [("/", "首页"), ("/agents", "AI 员工"), ("/tasks", "任务"), ("/messages", "消息")]
 
 
-def render(title: str, body: str, user: Optional[User] = None, notice: str = "", active: str = "") -> str:
+def render(title: str, body: str, user: Optional[User] = None, notice: str = "", active: str = "",
+           unread: int = 0) -> str:
     if user:
         who = (
             f'👤 {esc(user.username)}'
@@ -510,10 +582,14 @@ def render(title: str, body: str, user: Optional[User] = None, notice: str = "",
         if is_admin(user):
             items.append(("/admin/providers", "AI 引擎"))
             items.append(("/admin/users", "用户"))
-        nav = "".join(
-            f'<a href="{href}"{" class=active" if href == active else ""}>{text}</a>'
-            for href, text in items
-        )
+            items.append(("/admin/audit", "操作日志"))
+        nav = ""
+        for href, text in items:
+            badge = ""
+            # 未读数只挂在「消息」上，0 时不显示，避免满屏红点
+            if href == "/messages" and unread > 0:
+                badge = f'<span class="nav-dot">{unread if unread < 100 else "99+"}</span>'
+            nav += f'<a href="{href}"{" class=active" if href == active else ""}>{text}{badge}</a>'
     else:
         who = '<a href="/login">登录</a><a href="/register">注册</a>'
         nav = f'<a href="/"{"" if active == "/" else ""}>首页</a>'
@@ -530,7 +606,7 @@ def render(title: str, body: str, user: Optional[User] = None, notice: str = "",
 # --------------------------------------------------------------------------- 初始化
 # v3 新增列。旧库（线上那份）不会有这些列，必须在线补齐，否则 ORM 一查就 no such column。
 REQUIRED_COLUMNS = {
-    "users": [("token_version", "INTEGER DEFAULT 0")],
+    "users": [("token_version", "INTEGER DEFAULT 0"), ("last_read_at", "DATETIME")],
     "agents": [("provider", "TEXT")],
     "tasks": [("result", "TEXT"), ("completed_at", "DATETIME")],
     "subtasks": [
@@ -701,7 +777,7 @@ async def home(request: Request, db: Session = Depends(get_db)):
     warn = ""
     if user.id in DEFAULT_PW_USERS:
         warn = '<div class="warn">⚠️ 你正在使用默认口令，任何人试一下就能进你的系统。请立刻 <a href="/account/password">修改密码</a>。</div>'
-    return render("首页", warn + body, user, notice_from(request), "/")
+    return render("首页", warn + body, user, notice_from(request), "/", unread=unread_count(db, user))
 
 
 @app.get("/healthz")
@@ -783,6 +859,8 @@ async def login(request: Request, db: Session = Depends(get_db)):
         return RedirectResponse(url=f"/login?err={tip}", status_code=303)
 
     clear_login_fails(username)
+    audit(db, user, "登录", "user", user.id, f"来自 {ip}", request)
+    db.commit()
     response = RedirectResponse(url="/tasks", status_code=303)
     return set_auth_cookie(response, create_access_token(user), secure=is_https(request))
 
@@ -813,6 +891,7 @@ async def register(request: Request, db: Session = Depends(get_db)):
     db.commit()
     db.refresh(user)
     log_message(db, "账号注册", f"新成员「{username}」注册成功。", user)
+    audit(db, user, "注册", "user", user.id, "自助注册", request)
     db.commit()
     response = RedirectResponse(url="/tasks?ok=注册成功，已为你登录", status_code=303)
     return set_auth_cookie(response, create_access_token(user), secure=is_https(request))
@@ -854,6 +933,7 @@ async def change_password(request: Request, db: Session = Depends(get_db)):
     user.token_version = int(user.token_version or 0) + 1   # 其他设备上的旧 token 立即作废
     DEFAULT_PW_USERS.discard(user.id)
     log_message(db, "安全", f"「{user.username}」修改了登录密码，其他设备上的登录已失效。", user)
+    audit(db, user, "修改密码", "user", user.id, "会话版本 +1，其他设备失效", request)
     db.commit()
     response = RedirectResponse(url="/?ok=密码已更新，其他设备已退出", status_code=303)
     return set_auth_cookie(response, create_access_token(user), secure=is_https(request))
@@ -957,11 +1037,16 @@ async def tasks_page(request: Request, db: Session = Depends(get_db)):
       <h2 style="color:#2c3e50">任务（{total}）</h2>
       <a href="/tasks/create" class="btn">+ 新建任务</a>
     </div>
+    <div style="margin-bottom:10px">
+      <a href="/export/tasks.csv" class="btn btn-ghost btn-sm">⬇ 导出 CSV</a>
+      <a href="/export/tasks.json" class="btn btn-ghost btn-sm">⬇ 导出 JSON</a>
+      <span class="muted" style="margin-left:6px">{"导出全部用户的任务" if is_admin(user) else "只导出你自己的任务"}</span>
+    </div>
     <div style="margin-bottom:14px">{tab_html}</div>
     {items}
     {pager}
     """
-    return render("任务", body, user, notice_from(request), "/tasks")
+    return render("任务", body, user, notice_from(request), "/tasks", unread=unread_count(db, user))
 
 
 CREATE_BODY = """
@@ -1006,6 +1091,7 @@ async def create_task(request: Request, db: Session = Depends(get_db)):
     db.commit()
     db.refresh(task)
     log_message(db, "任务创建", f"新任务「{task.title}」已创建，等待派发。", user, task.id)
+    audit(db, user, "创建任务", "task", task.id, task.title[:60], request)
     db.commit()
     return RedirectResponse(url=f"/tasks/{task.id}?ok=任务已创建", status_code=303)
 
@@ -1425,6 +1511,7 @@ async def dispatch_task(task_id: int, request: Request, bg: BackgroundTasks,
     log_message(db, "任务派发",
                 f"任务「{task.title}」已派发：需求分析 → 方案设计 → 执行处理 → 检查总结 → 财务审核，共 {created} 个子任务。",
                 user, task_id)
+    audit(db, user, "派发任务", "task", task_id, f"生成 {created} 个子任务", request)
     db.commit()
 
     blockers = pipeline_blockers(db, task)
@@ -1481,6 +1568,7 @@ async def ai_run_task(task_id: int, request: Request, bg: BackgroundTasks,
             s.status = "pending"
             s.error_message = None
     log_message(db, "AI 补跑", f"任务「{task.title}」开始补跑未完成的步骤。", user, task_id)
+    audit(db, user, "补跑 AI", "task", task_id, "继续执行未完成步骤", request)
     db.commit()
     return _schedule_pipeline(bg, task_id, len(subs), "已开始依次执行未完成的步骤（共 %d 步）。")
 
@@ -1599,6 +1687,7 @@ async def reset_task(task_id: int, request: Request, db: Session = Depends(get_d
     removed = db.query(SubTask).filter(SubTask.task_id == task_id).delete(synchronize_session=False)
     task.status = "pending"
     log_message(db, "任务重置", f"任务「{task.title}」重置为待处理，清空 {removed} 个子任务。", user, task_id)
+    audit(db, user, "重置任务", "task", task_id, f"清空 {removed} 个子任务", request)
     db.commit()
     return JSONResponse({"message": "reset", "removed": removed})
 
@@ -1618,6 +1707,7 @@ async def delete_task(task_id: int, request: Request, db: Session = Depends(get_
     db.delete(task)
     db.commit()
     log_message(db, "任务删除", f"任务「{title}」已被 {user.username} 删除。", user, None)
+    audit(db, user, "删除任务", "task", task_id, title[:60], request)
     db.commit()
     return RedirectResponse(url="/tasks?ok=任务已删除", status_code=303)
 
@@ -1634,33 +1724,240 @@ async def messages_page(request: Request, db: Session = Depends(get_db)):
         task_id = int(task_id_raw)
     except ValueError:
         task_id = 0
+    # v3.5：按语义分组筛选，避免 19 种类型堆成一长串按钮
+    group = request.query_params.get("g") or ""
+    if group not in MSG_GROUP_MAP:
+        group = ""
 
-    q = db.query(Message)
-    if not is_admin(user):
-        q = q.filter((Message.sender_id == user.id) | (Message.task_id.in_(
-            db.query(Task.id).filter(Task.created_by == user.id)
-        )))
+    q = visible_messages_query(db, user)
     if task_id:
         q = q.filter(Message.task_id == task_id)
+    if group:
+        q = q.filter(Message.message_type.in_(MSG_GROUP_MAP[group]))
     msgs = q.order_by(Message.created_at.desc()).limit(80).all()
+
+    unread = unread_count(db, user)
+    cutoff = user.last_read_at
 
     items = ""
     for m in msgs:
         link = f'<a href="/tasks/{m.task_id}" style="color:#667eea">任务#{m.task_id}</a>' if m.task_id else ""
         sub = f'<span class="muted">子任务#{m.subtask_id}</span>' if m.subtask_id else ""
+        is_new = cutoff is None or (m.created_at and m.created_at > cutoff)
+        cls = "list-item unread" if is_new else "list-item"
         items += f"""
-        <div class="list-item">
+        <div class="{cls}">
           <div class="row"><span class="badge" style="background:#667eea">{esc(m.message_type or '')}</span>
           <span class="muted">{link} {sub} {m.created_at.strftime('%m-%d %H:%M:%S')}</span></div>
           <p style="margin-top:10px;line-height:1.7;color:#444">{esc(m.content or '')}</p>
         </div>
         """
     if not items:
-        items = ('<div class="empty">这个任务还没有流水记录。</div>' if task_id
-                 else '<div class="empty">还没有消息。创建并派发任务后，这里会记录每一步。</div>')
-    scope = f'<p class="muted">只看任务 #{task_id} · <a href="/messages" style="color:#667eea">看全部</a></p>' if task_id else ""
-    body = f'<h2 style="margin-bottom:10px;color:#2c3e50">消息记录</h2>{scope}{items}'
-    return render("消息", body, user, notice_from(request), "/messages")
+        if task_id:
+            items = '<div class="empty">这个任务还没有流水记录。</div>'
+        elif group:
+            items = '<div class="empty">这一类下还没有消息。</div>'
+        else:
+            items = '<div class="empty">还没有消息。创建并派发任务后，这里会记录每一步。</div>'
+
+    scope = (f'<p class="muted">只看任务 #{task_id} · <a href="/messages" style="color:#667eea">看全部</a></p>'
+             if task_id else "")
+    tabs = "".join(
+        f'<a class="btn btn-sm {"btn-blue" if group == key else "btn-ghost"}" href="/messages?'
+        f'{"g=" + key if key else ""}{"&task_id=" + str(task_id) if task_id else ""}">{label}</a>'
+        for key, label, _t in MSG_GROUPS
+    )
+    read_bar = ""
+    if unread:
+        read_bar = (
+            f'<div class="warn" style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">'
+            f'<span>你有 <b>{unread}</b> 条未读</span>'
+            f'<form method="post" action="/messages/read" style="margin:0">'
+            f'<input type="hidden" name="task_id" value="{task_id}">'
+            f'<input type="hidden" name="g" value="{esc(group)}">'
+            f'<button class="btn btn-sm" type="submit">一键已读</button></form></div>'
+        )
+    body = (f'<h2 style="margin-bottom:10px;color:#2c3e50">消息记录</h2>{scope}'
+            f'<div style="margin-bottom:14px">{tabs}</div>{read_bar}{items}')
+    return render("消息", body, user, notice_from(request), "/messages", unread=unread)
+
+
+@app.post("/messages/read")
+async def messages_mark_read(request: Request, db: Session = Depends(get_db)):
+    """一键已读：只推进 last_read_at 时间戳，不删不标记任何消息。"""
+    user = get_user_optional(request, db)
+    if not user:
+        return goto_login()
+    form = await request.form()
+    back = "/messages"
+    tid = (form.get("task_id") or "").strip()
+    grp = (form.get("g") or "").strip()
+    params = []
+    if tid:
+        params.append(f"task_id={url_quote(tid)}")
+    if grp:
+        params.append(f"g={url_quote(grp)}")
+    if params:
+        back += "?" + "&".join(params)
+    back += ("&" if params else "?") + "ok=" + url_quote("已全部标为已读")
+    user.last_read_at = datetime.utcnow()
+    audit(db, user, "消息已读", "message", None, "推进 last_read_at", request)
+    db.commit()
+    return RedirectResponse(url=back, status_code=303)
+
+
+# --------------------------------------------------------------------------- 操作日志页（v3.5）
+@app.get("/admin/audit", response_class=HTMLResponse)
+async def admin_audit(request: Request, db: Session = Depends(get_db)):
+    me, gate = admin_gate(request, db)
+    if gate:
+        return gate
+    action = (request.query_params.get("action") or "").strip()
+    who = (request.query_params.get("who") or "").strip()
+    try:
+        page = max(1, int(request.query_params.get("page") or 1))
+    except ValueError:
+        page = 1
+
+    q = db.query(AuditLog)
+    if action:
+        q = q.filter(AuditLog.action == action)
+    if who:
+        q = q.filter(AuditLog.actor_name.like(f"%{who}%"))
+    total = q.count()
+    size = 20
+    pages = max(1, (total + size - 1) // size)
+    page = min(page, pages)
+    rows = q.order_by(AuditLog.created_at.desc(), AuditLog.id.desc()) \
+            .offset((page - 1) * size).limit(size).all()
+
+    body_rows = ""
+    for r in rows:
+        target = f"{esc(r.target_type)}#{r.target_id}" if r.target_type else ""
+        detail = f'<span class="muted"> · {esc((r.detail or "")[:160])}</span>' if r.detail else ""
+        ip = f'<span class="when">{esc(r.ip or "")}</span>' if r.ip else ""
+        body_rows += (
+            f'<div class="audit-row"><span class="when">{r.created_at.strftime("%m-%d %H:%M:%S")}</span> '
+            f'<span class="who">{esc(r.actor_name or "-")}</span> '
+            f'<span class="act">{esc(r.action)}</span> '
+            f'<span class="muted">{target}</span>{detail} {ip}</div>'
+        )
+    if not body_rows:
+        body_rows = '<div class="empty">还没有操作记录。登录、建任务、派发、导出都会记一笔。</div>'
+
+    actions = [a for (a,) in db.query(AuditLog.action).distinct().order_by(AuditLog.action).all()]
+    opts = '<option value="">全部动作</option>' + "".join(
+        f'<option value="{esc(a)}"{" selected" if a == action else ""}>{esc(a)}</option>' for a in actions
+    )
+    pager = ""
+    if pages > 1:
+        base = f"/admin/audit?action={url_quote(action)}&who={url_quote(who)}"
+        pager = '<div class="pager">'
+        if page > 1:
+            pager += f'<a class="btn btn-ghost btn-sm" href="{base}&page={page - 1}">上一页</a>'
+        pager += f'<span class="muted" style="align-self:center">第 {page}/{pages} 页</span>'
+        if page < pages:
+            pager += f'<a class="btn btn-ghost btn-sm" href="{base}&page={page + 1}">下一页</a>'
+        pager += "</div>"
+
+    body = f"""
+    <div class="row" style="margin-bottom:14px">
+      <h2 style="color:#2c3e50">操作日志（{total}）</h2>
+      <a href="/export/tasks.csv" class="btn btn-ghost btn-sm">导出任务 CSV</a>
+    </div>
+    <p class="muted" style="margin-bottom:14px">只增不改，没有删除入口。记录谁在什么时候做了什么、来自哪个 IP。</p>
+    <form method="get" action="/admin/audit" class="card" style="padding:18px;margin-bottom:16px">
+      <div class="grid" style="margin:0">
+        <div><label>动作</label><select name="action">{opts}</select></div>
+        <div><label>操作者</label><input name="who" value="{esc(who)}" placeholder="用户名关键词"></div>
+        <div style="display:flex;align-items:flex-end"><button class="btn btn-sm" type="submit">筛选</button></div>
+      </div>
+    </form>
+    <div class="card">{body_rows}</div>
+    {pager}
+    """
+    return render("操作日志", body, me, notice_from(request), "/admin/audit")
+
+
+# --------------------------------------------------------------------------- 导出（v3.5）
+def _export_tasks(db: Session, user: User):
+    q = db.query(Task) if is_admin(user) else db.query(Task).filter(Task.created_by == user.id)
+    return q.order_by(Task.id.asc()).all()
+
+
+def _task_brief(db: Session, t: Task) -> dict:
+    subs = db.query(SubTask).filter(SubTask.task_id == t.id).order_by(SubTask.id.asc()).all()
+    return {
+        "id": t.id,
+        "title": t.title,
+        "description": t.description or "",
+        "status": t.status,
+        "status_text": TASK_STATUS_TEXT.get(t.status, t.status),
+        "priority": t.priority,
+        "created_by": t.created_by,
+        "created_at": t.created_at.strftime("%Y-%m-%d %H:%M:%S") if t.created_at else "",
+        "completed_at": t.completed_at.strftime("%Y-%m-%d %H:%M:%S") if t.completed_at else "",
+        "subtask_total": len(subs),
+        "subtask_done": sum(1 for s in subs if s.status == "completed"),
+        "subtask_failed": sum(1 for s in subs if s.status == "failed"),
+        "subtasks": [
+            {
+                "id": s.id, "title": s.title, "status": s.status,
+                "agent_id": s.assigned_to, "provider": s.provider,
+                "retry_count": s.retry_count,
+                "result": s.result or "",
+                "error_message": s.error_message or "",
+                "started_at": s.started_at.strftime("%Y-%m-%d %H:%M:%S") if s.started_at else "",
+                "completed_at": s.completed_at.strftime("%Y-%m-%d %H:%M:%S") if s.completed_at else "",
+            }
+            for s in subs
+        ],
+        "result": t.result or "",
+    }
+
+
+@app.get("/export/tasks.json")
+async def export_tasks_json(request: Request, db: Session = Depends(get_db)):
+    user = get_user_optional(request, db)
+    if not user:
+        return goto_login()
+    tasks = _export_tasks(db, user)
+    payload = {
+        "exported_at": datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S UTC"),
+        "exported_by": user.username,
+        "scope": "全部用户" if is_admin(user) else "仅本人",
+        "version": APP_VERSION,
+        "tasks": [_task_brief(db, t) for t in tasks],
+    }
+    audit(db, user, "导出", "export", None, f"JSON {len(tasks)} 条任务", request)
+    db.commit()
+    data = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+    fname = f"aigos-tasks-{datetime.utcnow().strftime('%Y%m%d-%H%M%S')}.json"
+    return StreamingResponse(io.BytesIO(data), media_type="application/json",
+                             headers={"Content-Disposition": f'attachment; filename="{fname}"'})
+
+
+@app.get("/export/tasks.csv")
+async def export_tasks_csv(request: Request, db: Session = Depends(get_db)):
+    user = get_user_optional(request, db)
+    if not user:
+        return goto_login()
+    tasks = _export_tasks(db, user)
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(["任务ID", "标题", "状态", "优先级", "创建人ID", "创建时间", "完成时间",
+                "子任务总数", "已完成", "失败", "任务汇总结果"])
+    for t in tasks:
+        b = _task_brief(db, t)
+        w.writerow([b["id"], b["title"], b["status_text"], b["priority"], b["created_by"],
+                    b["created_at"], b["completed_at"], b["subtask_total"], b["subtask_done"],
+                    b["subtask_failed"], (b["result"] or "")[:2000]])
+    audit(db, user, "导出", "export", None, f"CSV {len(tasks)} 条任务", request)
+    db.commit()
+    data = ("\ufeff" + buf.getvalue()).encode("utf-8")   # BOM：Excel 直接打开不乱码
+    fname = f"aigos-tasks-{datetime.utcnow().strftime('%Y%m%d-%H%M%S')}.csv"
+    return StreamingResponse(io.BytesIO(data), media_type="text/csv; charset=utf-8",
+                             headers={"Content-Disposition": f'attachment; filename="{fname}"'})
 
 
 # --------------------------------------------------------------------------- 用户管理（v3.1）
@@ -1772,6 +2069,7 @@ async def admin_bind_agent(agent_id: int, request: Request, db: Session = Depend
         return RedirectResponse(url="/admin/providers?err=未知引擎", status_code=303)
     agent.provider = provider or None
     log_message(db, "引擎绑定", f"管理员「{me.username}」把「{agent.name}」的引擎改为 {provider or '未绑定'}。", me)
+    audit(db, me, "绑定引擎", "agent", agent.id, f"{agent.name} → {provider or '未绑定'}", request)
     db.commit()
     tip = f"「{agent.name}」已切到 {ai_engine.SPECS.get(provider, {}).get('display', '未绑定')}"
     return RedirectResponse(url="/admin/providers?ok=" + url_quote(tip), status_code=303)
@@ -1856,6 +2154,7 @@ async def admin_reset_password(uid: int, request: Request, db: Session = Depends
     DEFAULT_PW_USERS.discard(target.id)
     clear_login_fails(target.username)   # 管理员重置 = 顺手解锁，别把人锁在门外
     log_message(db, "安全", f"管理员「{me.username}」重置了「{target.username}」的密码。", me)
+    audit(db, me, "重置密码", "user", target.id, f"目标 {target.username}", request)
     db.commit()
     return RedirectResponse(
         url=f"/admin/users?ok=已重置：{url_quote(target.username)} 新密码 {url_quote(temp)}（仅显示一次，请立即记录）",
@@ -1883,6 +2182,7 @@ async def admin_delete_user(uid: int, request: Request, db: Session = Depends(ge
     db.query(Message).filter(Message.receiver_id == target.id).update({Message.receiver_id: None})
     db.delete(target)
     log_message(db, "安全", f"管理员「{me.username}」删除了账号「{name}」。", me)
+    audit(db, me, "删除账号", "user", None, f"目标 {name}", request)
     db.commit()
     return RedirectResponse(url=f"/admin/users?ok=已删除账号「{url_quote(name)}」", status_code=303)
 

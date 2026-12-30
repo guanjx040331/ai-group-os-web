@@ -326,6 +326,74 @@ def main():
     r = member.get(f"/messages?task_id={task_id}")
     check("成员看不到别人的任务流水（筛选不绕过权限）", r.status_code == 200 and f"任务#{task_id}" not in r.text)
 
+    print("[15b] v3.5 消息分组 · 未读 · 一键已读")
+    r = admin.get("/messages")
+    check("消息页有 5 个语义分组",
+          all(k in r.text for k in ["全部", "AI 执行", "任务", "步骤", "账号与安全"]))
+    r = admin.get("/messages?g=task")
+    check("分组筛选 g=task 200", r.status_code == 200, r.status_code)
+    check("分组筛选后只剩任务类消息",
+          ("任务派发" in r.text or "任务创建" in r.text) and "账号注册" not in r.text)
+    r = admin.get("/messages?g=nonsense")
+    check("非法分组回退到全部、不报错", r.status_code == 200 and "消息记录" in r.text, r.status_code)
+    r = admin.get("/messages")
+    check("有未读时页面出现「一键已读」", "一键已读" in r.text and "条未读" in r.text)
+    r = admin.post("/messages/read")
+    check("一键已读 → 303 带 ok", r.status_code == 303 and "ok=" in r.headers.get("location", ""),
+          r.headers.get("location"))
+    r = admin.get("/messages")
+    check("已读后未读提示消失", "条未读" not in r.text and "一键已读" not in r.text)
+    check("已读不删除任何消息", "消息记录" in r.text)
+
+    print("[15c] v3.5 操作日志")
+    r = admin.get("/admin/audit")
+    check("管理员打开操作日志 200", r.status_code == 200 and "操作日志" in r.text, r.status_code)
+    check("审计里能查到登录与建任务", "登录" in r.text and "创建任务" in r.text)
+    r = admin.get("/admin/audit?action=" + "创建任务")
+    check("按动作筛选生效", r.status_code == 200 and "创建任务" in r.text, r.status_code)
+    r = admin.get("/admin/audit?who=nobody-here")
+    check("按操作者筛选无结果时给空态", r.status_code == 200 and "还没有操作记录" in r.text, r.status_code)
+    r = member.get("/admin/audit")
+    check("普通成员被挡在操作日志外", r.status_code == 303 and "err=" in r.headers.get("location", ""),
+          r.headers.get("location"))
+    r = anon.get("/admin/audit")
+    check("匿名访问操作日志跳登录", r.status_code == 303 and "/login" in r.headers.get("location", ""))
+    r = admin.get("/tasks")
+    check("管理员导航里有「操作日志」入口", 'href="/admin/audit"' in r.text)
+    check("成员导航里没有操作日志入口", 'href="/admin/audit"' not in member.get("/tasks").text)
+
+    print("[15d] v3.5 导出")
+    import json as _json
+    r = admin.get("/export/tasks.csv")
+    check("CSV 导出 200", r.status_code == 200, r.status_code)
+    check("CSV 是附件且带 UTF-8 BOM", "attachment" in r.headers.get("content-disposition", "")
+          and r.content.startswith(b"\xef\xbb\xbf") and "csv" in r.headers.get("content-type", ""),
+          r.headers.get("content-type"))
+    check("CSV 含中文表头", "任务ID" in r.text)
+    admin_rows = [ln for ln in r.text.splitlines() if ln.strip()]
+    check("管理员 CSV 含至少一条任务", len(admin_rows) >= 2, f"行数 {len(admin_rows)}")
+    r = admin.get("/export/tasks.json")
+    check("JSON 导出 200", r.status_code == 200, r.status_code)
+    try:
+        payload = _json.loads(r.text)
+    except Exception as e:
+        payload = {}
+        check("JSON 可解析", False, str(e))
+    else:
+        check("JSON 可解析", True)
+    check("JSON 含 exported_at 与 tasks 数组",
+          isinstance(payload.get("tasks"), list) and "exported_at" in payload,
+          list(payload.keys())[:5])
+    check("JSON 里子任务带出来", any(t.get("subtasks") for t in payload.get("tasks", [])))
+    r = member.get("/export/tasks.csv")
+    member_rows = [ln for ln in r.text.splitlines() if ln.strip()]
+    check("成员导出只有自己那部分（0 条任务 = 只有表头）", r.status_code == 200 and len(member_rows) == 1,
+          f"行数 {len(member_rows)}")
+    r = anon.get("/export/tasks.json")
+    check("未登录导出跳登录", r.status_code == 303 and "/login" in r.headers.get("location", ""))
+    r = admin.get("/admin/audit?action=导出")
+    check("导出动作被写进审计", r.status_code == 200 and "导出" in r.text, r.status_code)
+
     # ---------- 清理 ----------
     print("[16] 清理与退出")
     r = admin.post(f"/tasks/{task_id}/delete")
