@@ -15,6 +15,7 @@ AI Group OS 验收脚本（可对着本地或线上跑）
 import argparse
 import re
 import sys
+import time
 from urllib.parse import unquote
 import threading
 
@@ -37,6 +38,7 @@ def main():
     ap.add_argument("--base-url", default="http://127.0.0.1:8013")
     args = ap.parse_args()
     base = args.base_url.rstrip("/")
+    stamp = str(int(time.time()))
     admin_pw = "admin123"
     print(f"目标：{base}\n")
 
@@ -107,6 +109,10 @@ def main():
     [t.join() for t in threads]
     created = [x.json().get("created", 0) for x in results if x.status_code == 200]
     check("8 并发派发只有一次真正创建", sorted(created) == [0, 0, 0, 0, 0, 0, 0, 4], created)
+    body = [x.json() for x in results if x.status_code == 200 and x.json().get("created") == 4][0]
+    check("派发响应带 auto_run 字段", "auto_run" in body, body)
+    if body.get("auto_run") is False:
+        check("未配密钥时给出明确提示而非静默", "未配置密钥" in (body.get("warning") or ""), body.get("warning"))
 
     r = admin.get(task_url)
     check("详情页出现 4 个流水线标题",

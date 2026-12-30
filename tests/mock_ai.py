@@ -1,0 +1,55 @@
+#!/usr/bin/env python3
+"""
+本地假 AI 端点（验收专用，不参与线上）
+
+用途：不花一分钱、不碰真密钥，把「派发 → 后台调 AI → 产出落库 → 任务汇总」整条链
+在不联网的情况下真跑一遍。接口形状对齐 OpenAI /chat/completions。
+
+用法：
+    python tests/mock_ai.py 8199
+然后带这些环境变量启动应用：
+    AI_BASE_URL_OVERRIDE=http://127.0.0.1:8199/v1
+    KIMI_API_KEY=test  DEEPSEEK_API_KEY=test  DOUBAO_API_KEY=test
+"""
+import json
+import re
+import sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+
+class H(BaseHTTPRequestHandler):
+    def do_POST(self):
+        n = int(self.headers.get("content-length") or 0)
+        raw = self.rfile.read(n).decode("utf-8", "ignore")
+        try:
+            body = json.loads(raw or "{}")
+        except ValueError:
+            body = {}
+        prompt = ""
+        for m in body.get("messages", []):
+            if m.get("role") == "user":
+                prompt = m.get("content") or ""
+        step = re.search(r"第\s*(\d+)\s*步：([^\n]+)", prompt)
+        title = (step.group(2).strip() if step else "步骤")
+        idx = step.group(1) if step else "?"
+        content = (
+            f"MOCK 产出｜第 {idx} 步「{title}」\n"
+            f"1. 这是假端点返回的正文，用于验证整条执行链。\n"
+            f"2. 收到提示词 {len(prompt)} 字，模型名 {body.get('model')}。\n"
+            "3. 若看到这段文字出现在子任务产出里，说明调用、落库、汇总三处都通了。"
+        )
+        out = {"choices": [{"message": {"role": "assistant", "content": content}}]}
+        data = json.dumps(out, ensure_ascii=False).encode()
+        self.send_response(200)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def log_message(self, *a):
+        pass
+
+
+if __name__ == "__main__":
+    port = int(sys.argv[1]) if len(sys.argv) > 1 else 8199
+    HTTPServer(("127.0.0.1", port), H).serve_forever()

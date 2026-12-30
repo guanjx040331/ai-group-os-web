@@ -1,12 +1,11 @@
 """
-AI Group OS · v2（完善版）
+AI Group OS · v3.2
 
-本版不含任何真实 AI 调用，目标是把现有 4 个模块补成"能真跑完一轮"的系统：
-用户注册/改密、任务与子任务的完整状态机、结果落库、消息联动、权限隔离、
-输入转义、错误页、密钥与数据库配置加固。
+在 v3.1（登录态/幂等派发/状态机/交易式迁移/限流/会话版本/用户管理）之上，接入真实 AI：
+派发后按 4 步流水线依次调用对应引擎，产出落 subtasks.result，失败原因落 error_message，
+任务级结果由 build_task_result() 自动汇总。引擎密钥只从环境变量读，不入库、不落盘。
 
-设计约束（重要）：数据库表结构**一字未改**，不新增字段，因此旧库可直接沿用，
-不需要任何迁移脚本。
+新列：agents.provider（引擎键），由启动幂等迁移补齐，旧库直接沿用。
 """
 from fastapi import FastAPI, Request, Depends, HTTPException
 from fastapi.responses import HTMLResponse, RedirectResponse, JSONResponse
@@ -25,6 +24,10 @@ from urllib.parse import quote as url_quote
 from jose import JWTError, jwt
 from passlib.context import CryptContext
 from pydantic import BaseModel
+from fastapi import BackgroundTasks
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import ai as ai_engine
 
 # --------------------------------------------------------------------------- 配置
 LEGACY_DEFAULT_SECRET = "your-secret-key-here-change-in-production"
@@ -138,6 +141,8 @@ class Agent(Base):
     id = Column(Integer, primary_key=True, index=True)
     name = Column(String, index=True)
     role = Column(String, index=True)
+    # v3.2：该员工用哪个 AI 引擎（kimi/deepseek/doubao/...），旧库由启动迁移补齐
+    provider = Column(String, nullable=True)
     capability_profile = Column(Text)
     status = Column(String, default="active")
     created_at = Column(DateTime, default=datetime.utcnow)
@@ -172,6 +177,7 @@ class SubTask(Base):
     created_at = Column(DateTime, default=datetime.utcnow)
     # v3 新增：失败留痕与重试计数
     error_message = Column(Text, nullable=True)
+    started_at = Column(DateTime, nullable=True)
     retry_count = Column(Integer, default=0)
     completed_at = Column(DateTime, nullable=True)
     failed_at = Column(DateTime, nullable=True)
@@ -429,6 +435,7 @@ def render(title: str, body: str, user: Optional[User] = None, notice: str = "",
         )
         items = list(NAV_ITEMS)
         if is_admin(user):
+            items.append(("/admin/providers", "AI 引擎"))
             items.append(("/admin/users", "用户"))
         nav = "".join(
             f'<a href="{href}"{" class=active" if href == active else ""}>{text}</a>'
@@ -451,9 +458,11 @@ def render(title: str, body: str, user: Optional[User] = None, notice: str = "",
 # v3 新增列。旧库（线上那份）不会有这些列，必须在线补齐，否则 ORM 一查就 no such column。
 REQUIRED_COLUMNS = {
     "users": [("token_version", "INTEGER DEFAULT 0")],
+    "agents": [("provider", "TEXT")],
     "tasks": [("result", "TEXT"), ("completed_at", "DATETIME")],
     "subtasks": [
         ("error_message", "TEXT"),
+        ("started_at", "DATETIME"),
         ("retry_count", "INTEGER DEFAULT 0"),
         ("completed_at", "DATETIME"),
         ("failed_at", "DATETIME"),
@@ -514,8 +523,14 @@ def init_db():
             {"name": "测试工程师", "role": "tester", "capability_profile": "测试用例、集成测试、质量报告"},
         ]
         for data in agents:
-            if not db.query(Agent).filter(Agent.role == data["role"]).first():
+            row = db.query(Agent).filter(Agent.role == data["role"]).first()
+            if not row:
+                data = dict(data, provider=ai_engine.ROLE_DEFAULT_PROVIDER.get(data["role"]))
                 db.add(Agent(**data))
+                db.commit()
+            elif not row.provider:
+                # 老库里已存在的员工：补上引擎绑定，不动别的字段
+                row.provider = ai_engine.ROLE_DEFAULT_PROVIDER.get(row.role)
                 db.commit()
 
         # 启动时算一次"谁还在用默认口令"
@@ -771,6 +786,8 @@ async def agents_page(request: Request, db: Session = Depends(get_db)):
         <div class="list-item">
           <div class="row"><h3>{esc(a.name)}</h3><span class="badge" style="background:{color}">{esc(a.status)}</span></div>
           <p class="muted"><strong>角色：</strong>{esc(a.role)}</p>
+          <p class="muted"><strong>引擎：</strong>{esc(ai_engine.SPECS.get(a.provider or '', {}).get('display', '未绑定'))}
+            {'' if ai_engine.configured(a.provider or '') else '（密钥未配置）'}</p>
           <p class="muted"><strong>能力：</strong>{esc(a.capability_profile or '')}</p>
           <div class="meta"><span>已完成 {done}</span><span>进行中 {live}</span></div>
         </div>
@@ -903,6 +920,18 @@ def _subtask_sequence(db: Session, task_id: int):
     return db.query(SubTask).filter(SubTask.task_id == task_id).order_by(SubTask.id).all()
 
 
+def _duration_text(task: Task) -> str:
+    if not task.created_at:
+        return "-"
+    end = task.completed_at or datetime.utcnow()
+    secs = max(0, int((end - task.created_at).total_seconds()))
+    if secs < 60:
+        return f"{secs} 秒"
+    if secs < 3600:
+        return f"{secs // 60} 分 {secs % 60} 秒"
+    return f"{secs // 3600} 小时 {(secs % 3600) // 60} 分"
+
+
 def build_task_result(db: Session, task: Task) -> str:
     """把 4 个子任务的产出拼成一份任务级总结，落进 tasks.result。"""
     subs = _subtask_sequence(db, task.id)
@@ -951,6 +980,9 @@ async def task_detail(request: Request, task_id: int, db: Session = Depends(get_
         color = SUBTASK_STATUS_COLOR.get(s.status, "#95a5a6")
         text = SUBTASK_STATUS_TEXT.get(s.status, s.status)
         agent_name = s.agent.name if s.agent else "未分配"
+        prov = (s.agent.provider if s.agent and s.agent.provider else "")
+        if prov:
+            agent_name += " · " + ai_engine.SPECS.get(prov, {}).get("display", prov)
         retry_txt = f'　·　已重试 {s.retry_count} 次' if s.retry_count else ""
         time_txt = ""
         if s.status == "completed" and s.completed_at:
@@ -1013,8 +1045,23 @@ async def task_detail(request: Request, task_id: int, db: Session = Depends(get_
         action_block = '<div class="flash ok">✅ 任务已完成，子任务产出已汇总到任务结果</div>'
     else:
         failed_n = sum(1 for s in subs if s.status == "failed")
-        hint = f'（其中 {failed_n} 步失败，需重试）' if failed_n else ""
-        action_block = f'<div class="flash ok">🚀 已派发，按顺序推进子任务即可{hint}</div>'
+        hint = f'（其中 {failed_n} 步失败，见下方红框）' if failed_n else ""
+        blockers = pipeline_blockers(db, task)
+        if blockers:
+            action_block = (
+                f'<div class="flash" style="background:#fff7e6;border-color:#f5c26b;color:#8a5a00">'
+                f'⚠️ 这些引擎还没配密钥：{esc("、".join(blockers))}。子任务已建好，配好环境变量后点下面的按钮补跑。</div>'
+                f'<button class="btn btn-green" style="width:100%;margin-top:10px" '
+                f'onclick="act(\'/tasks/{task.id}/ai-run\')">▶ 继续 AI 执行</button>'
+            )
+        elif failed_n or any(s.status != "completed" for s in subs):
+            action_block = (
+                f'<div class="flash ok">🚀 已派发{hint}。点下面的按钮让 AI 接着跑（已完成的步骤会跳过）。</div>'
+                f'<button class="btn btn-green" style="width:100%;margin-top:10px" '
+                f'onclick="act(\'/tasks/{task.id}/ai-run\')">▶ 继续 AI 执行</button>'
+            )
+        else:
+            action_block = '<div class="flash ok">✅ 全部子任务已完成</div>'
 
     reset_block = ""
     if subs and task.status != "completed":
@@ -1032,13 +1079,22 @@ async def task_detail(request: Request, task_id: int, db: Session = Depends(get_
         </div>
         """
 
+    auto_refresh = ""
+    running = any(x.status == "in_progress" for x in subs) or (
+        task.status == "dispatched" and any(x.status == "pending" for x in subs)
+        and not pipeline_blockers(db, task))
+    if running:
+        auto_refresh = '<script>setTimeout(function(){location.reload()}, 4000);</script>'
+
     body = f"""
     <div class="card">
       <div class="row"><h2>{esc(task.title)}</h2>
         <span class="badge" style="background:{TASK_STATUS_COLOR.get(task.status,'#95a5a6')}">{TASK_STATUS_TEXT.get(task.status, task.status)}</span></div>
       <p class="muted" style="white-space:pre-wrap">{esc(task.description or '')}</p>
       <div class="progress"><i style="width:{pct}%"></i></div>
-      <div class="meta"><span>优先级 {'⭐' * (task.priority or 1)}</span><span>子任务 {finished}/{len(subs)}</span><span>创建 {task.created_at.strftime('%Y-%m-%d %H:%M')}</span></div>
+      <div class="meta"><span>优先级 {'⭐' * (task.priority or 1)}</span><span>子任务 {finished}/{len(subs)}</span>
+        <span>失败 {sum(1 for s in subs if s.status == "failed")}</span><span>耗时 {_duration_text(task)}</span>
+        <span>创建 {task.created_at.strftime('%Y-%m-%d %H:%M')}</span></div>
       {action_block}
       <div style="margin-top:10px">{reset_block}
         <button class="btn btn-red btn-sm" onclick="delTask()">🗑️ 删除任务</button>
@@ -1055,7 +1111,10 @@ async def task_detail(request: Request, task_id: int, db: Session = Depends(get_
       try {{
         const r = await fetch(url, {{ method: 'POST', credentials: 'same-origin' }});
         const d = await r.json().catch(() => ({{}}));
-        if (r.ok) {{ location.reload(); }}
+        if (r.ok) {{
+          if (d.warning && d.auto_run === false) {{ alert(d.warning); }}
+          location.reload();
+        }}
         else {{ alert('❌ ' + (d.detail || r.status)); if (btn) {{ btn.disabled = false; btn.textContent = '重试'; }} }}
       }} catch (e) {{
         alert('❌ ' + e.message);
@@ -1074,13 +1133,128 @@ async def task_detail(request: Request, task_id: int, db: Session = Depends(get_
       if (r.ok) location.reload(); else alert('❌ ' + (d.detail || r.status));
     }}
     </script>
+    {auto_refresh}
     """
     return render(task.title, body, user, notice_from(request), "/tasks")
 
 
+# --------------------------------------------------------------------------- AI 流水线（v3.2）
+AI_STEP_HINT = {
+    "需求分析": "先给需求要点与边界（含明确的非目标），再列验收标准，逐条编号。",
+    "方案设计": "给出技术方案：数据结构、接口/页面要点、关键取舍与风险，逐条编号。",
+    "执行处理": "按方案产出可落地内容：文件清单 + 关键代码片段或操作步骤，不要空话。",
+    "检查总结": "对照第一步的验收标准逐条核对，给出通过/未通过结论、遗留问题与改进建议。",
+}
+
+
+def pipeline_targets(db: Session, task: Task):
+    """返回 [(subtask, agent, provider_key)]，顺序即执行顺序。"""
+    out = []
+    for sub in _subtask_sequence(db, task.id):
+        agent = db.query(Agent).filter(Agent.id == sub.assigned_to).first() if sub.assigned_to else None
+        provider = (agent.provider if agent and agent.provider else None) or "deepseek"
+        out.append((sub, agent, provider))
+    return out
+
+
+def pipeline_blockers(db: Session, task: Task):
+    """哪些引擎还没配密钥 —— 有任何一个没配就不自动跑，避免半自动的半成品。"""
+    blockers = []
+    for sub, agent, provider in pipeline_targets(db, task):
+        if sub.status == "completed":
+            continue
+        if not ai_engine.configured(provider):
+            label = f"{agent.name if agent else '未分配'}→{provider}"
+            if label not in blockers:
+                blockers.append(label)
+    return blockers
+
+
+async def run_ai_pipeline(task_id: int):
+    """
+    后台按顺序真实调用 AI。
+
+    稳定性约束（吃过亏）：
+    - 每步用短事务 + 按主键批量 UPDATE，不长期持有 ORM 对象（任务被重置/删除时不会 StaleDataError）；
+    - 整段包在 try/except 里：后台出错只写日志，绝不把异常抛回那个 HTTP 请求。
+    """
+    db = SessionLocal()
+    try:
+        task = db.query(Task).filter(Task.id == task_id).first()
+        if not task:
+            return
+        creator_id = task.created_by
+        order = [(x.id, x.title) for x in _subtask_sequence(db, task_id)]
+        prev = []
+        for sub_id, sub_title in order:
+            cur = db.query(SubTask).filter(SubTask.id == sub_id).first()
+            if cur is None:                      # 已被重置/删除
+                return
+            if cur.status == "completed":
+                prev.append((sub_title, cur.result or ""))
+                continue
+            agent = db.query(Agent).filter(Agent.id == cur.assigned_to).first() if cur.assigned_to else None
+            provider = (agent.provider if agent and agent.provider else None) or "deepseek"
+            display = ai_engine.SPECS.get(provider, {}).get("display", provider)
+            task_title, task_desc = task.title, task.description
+
+            db.query(SubTask).filter(SubTask.id == sub_id).update(
+                {SubTask.status: "in_progress", SubTask.started_at: datetime.utcnow()},
+                synchronize_session=False)
+            log_message(db, "AI 呼叫", f"「{sub_title}」交给 {display} 执行。", _user(db, creator_id), task_id, sub_id)
+            db.commit()
+
+            prompt = _ai_prompt_raw(task_title, task_desc, sub_title, prev)
+            try:
+                text = await ai_engine.chat(provider, prompt)
+            except Exception as e:                # AIError 与意外异常一视同仁：留痕、停住
+                msg = (str(e) if isinstance(e, ai_engine.AIError) else f"{type(e).__name__}: {e}")[:1000]
+                db.query(SubTask).filter(SubTask.id == sub_id).update(
+                    {SubTask.status: "failed", SubTask.failed_at: datetime.utcnow(),
+                     SubTask.error_message: msg}, synchronize_session=False)
+                log_message(db, "AI 失败", f"「{sub_title}」调用 {display} 失败：{msg}",
+                            _user(db, creator_id), task_id, sub_id)
+                db.commit()
+                return
+
+            db.query(SubTask).filter(SubTask.id == sub_id).update(
+                {SubTask.status: "completed", SubTask.completed_at: datetime.utcnow(),
+                 SubTask.result: text, SubTask.error_message: None}, synchronize_session=False)
+            log_message(db, "AI 产出", f"「{sub_title}」由 {display} 完成，产出 {len(text)} 字。",
+                        _user(db, creator_id), task_id, sub_id)
+            db.commit()
+            prev.append((sub_title, text))
+
+        task = db.query(Task).filter(Task.id == task_id).first()
+        if task:
+            _maybe_complete_task(db, task, _user(db, creator_id))
+    except Exception as e:                        # 兜底：后台任何异常不得影响请求
+        print(f"⚠️  AI 流水线异常（task={task_id}）：{type(e).__name__}: {e}", file=sys.stderr)
+    finally:
+        db.close()
+
+
+def _user(db: Session, user_id):
+    return db.query(User).filter(User.id == user_id).first() if user_id else None
+
+
+def _ai_prompt_raw(task_title: str, task_desc: str, sub_title: str, prev: list) -> str:
+    ctx = "\n\n".join(f"【{t}】\n{(r or '')[:800]}" for t, r in prev) or "（这是第一步）"
+    hint = AI_STEP_HINT.get(sub_title, "完成本步骤。")
+    return (
+        f"任务标题：{task_title}\n"
+        f"任务描述：{task_desc or '（无）'}\n\n"
+        f"前序产出：\n{ctx}\n\n"
+        f"你现在负责第 {len(prev) + 1} 步：{sub_title}。\n"
+        f"要求：{hint}\n"
+        "只输出正文，不要复述指令，不要客套。中文回答，可用小标题与列表。"
+    )
+
+
 # --------------------------------------------------------------------------- 任务动作
 @app.post("/tasks/{task_id}/dispatch")
-async def dispatch_task(task_id: int, request: Request, db: Session = Depends(get_db)):
+async def dispatch_task(task_id: int, request: Request, bg: BackgroundTasks,
+                        db: Session = Depends(get_db)):
     user = get_user_optional(request, db)
     if not user:
         raise HTTPException(status_code=401, detail="请先登录")
@@ -1119,7 +1293,56 @@ async def dispatch_task(task_id: int, request: Request, db: Session = Depends(ge
                 f"任务「{task.title}」已派发：需求分析 → 方案设计 → 执行处理 → 检查总结，共 {created} 个子任务。",
                 user, task_id)
     db.commit()
-    return JSONResponse({"message": "Task dispatched successfully", "created": created})
+
+    blockers = pipeline_blockers(db, task)
+    if blockers:
+        tip = "、".join(blockers)
+        log_message(db, "AI 待配置",
+                    f"任务「{task.title}」暂不自动执行：{tip} 缺少密钥。配好环境变量后再点一次「继续 AI 执行」即可。",
+                    user, task_id)
+        db.commit()
+        return JSONResponse({"message": "Task dispatched successfully", "created": created,
+                             "auto_run": False,
+                             "warning": f"未配置密钥：{tip}。子任务已建好，可手动执行或配好密钥后再跑。"})
+
+    bg.add_task(run_ai_pipeline, task_id)
+    return JSONResponse({"message": "Task dispatched successfully", "created": created,
+                         "auto_run": True,
+                         "warning": f"已交给 AI 依次执行（共 {created} 步），页面会自动刷新进度。"})
+
+
+@app.post("/tasks/{task_id}/ai-run")
+async def ai_run_task(task_id: int, request: Request, bg: BackgroundTasks,
+                      db: Session = Depends(get_db)):
+    """给已派发但没跑完（缺密钥/手动失败后重试）的任务补跑 AI。已完成步骤跳过。"""
+    user = get_user_optional(request, db)
+    if not user:
+        raise HTTPException(status_code=401, detail="请先登录")
+    task = db.query(Task).filter(Task.id == task_id).first()
+    if not task:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    if not can_access(user, task):
+        raise HTTPException(status_code=403, detail="无权操作该任务")
+    subs = _subtask_sequence(db, task_id)
+    if not subs:
+        raise HTTPException(status_code=400, detail="还没有子任务，先点「分发给 AI 执行」")
+    if all(s.status == "completed" for s in subs):
+        return JSONResponse({"message": "already completed", "auto_run": False,
+                             "warning": "所有子任务都已完成，无需再跑。"})
+    blockers = pipeline_blockers(db, task)
+    if blockers:
+        raise HTTPException(status_code=400,
+                            detail="未配置密钥：" + "、".join(blockers) + "。先在 Railway 配好环境变量。")
+    # 把失败/卡住的步骤退回可执行状态，已完成的不动
+    for s in subs:
+        if s.status in ("failed", "in_progress"):
+            s.status = "pending"
+            s.error_message = None
+    log_message(db, "AI 补跑", f"任务「{task.title}」开始补跑未完成的步骤。", user, task_id)
+    db.commit()
+    bg.add_task(run_ai_pipeline, task_id)
+    return JSONResponse({"message": "pipeline started", "auto_run": True,
+                         "warning": "已开始依次执行未完成的步骤。"})
 
 
 @app.post("/subtasks/{subtask_id}/start")
@@ -1313,6 +1536,72 @@ def admin_gate(request: Request, db: Session):
 
 def count_admins(db: Session) -> int:
     return db.query(User).filter(User.role == "admin").count()
+
+
+AI_ENGINE_HELP = """
+<p class="muted">密钥只从 Railway 的环境变量读，<b>不写进数据库、不写进仓库</b>。配好后点「测试」验证一次连通。</p>
+"""
+
+
+@app.get("/admin/providers", response_class=HTMLResponse)
+async def admin_providers(request: Request, db: Session = Depends(get_db)):
+    me, gate = admin_gate(request, db)
+    if gate:
+        return gate
+    rows = ""
+    for name in ai_engine.SPECS:
+        st = ai_engine.status_of(name)
+        ok = st["configured"]
+        badge = ('<span class="badge" style="background:#27ae60">已配置</span>' if ok
+                 else '<span class="badge" style="background:#e67e22">未配置</span>')
+        rows += f"""
+        <tr>
+          <td><strong>{esc(st['display'])}</strong><br><span class="muted">{esc(st['name'])}</span></td>
+          <td>{badge}<br><span class="muted">{esc(st['key_env'])}</span><br>
+              <span class="muted">{esc(st['key_hint'])}</span></td>
+          <td><span class="muted">{esc(st['model'])}</span></td>
+          <td><span class="muted" style="word-break:break-all">{esc(st['base'])}</span><br>
+              <span class="muted">{esc(st['strengths'])}</span></td>
+          <td>
+            <form method="post" action="/admin/providers/{esc(st['name'])}/test" style="display:inline">
+              <button class="btn btn-sm" style="background:#3498db">测试</button>
+            </form>
+          </td>
+        </tr>
+        """
+    bound = ", ".join(
+        f"{a.name}→{ai_engine.SPECS.get(a.provider or '', {}).get('display', a.provider or '未绑定')}"
+        for a in db.query(Agent).order_by(Agent.id).all()
+    )
+    body = f"""
+    <h2 style="margin-bottom:8px;color:#2c3e50">AI 引擎</h2>
+    {AI_ENGINE_HELP}
+    <p class="muted">员工绑定：{esc(bound)}</p>
+    <table class="table">
+      <thead><tr><th>引擎</th><th>密钥</th><th>模型</th><th>接口</th><th>操作</th></tr></thead>
+      <tbody>{rows}</tbody>
+    </table>
+    <p class="muted" style="margin-top:14px">Railway → Variables 里加：<code>DEEPSEEK_API_KEY</code>、<code>DOUBAO_API_KEY</code>、<code>KIMI_API_KEY</code> 等；
+    豆包还需要把 Ark 控制台的推理接入点 ID 设到 <code>DOUBAO_MODEL</code>。改完 Railway 会重启一次，密钥即生效。</p>
+    """
+    return render("AI 引擎", body, me, notice_from(request), "/admin/providers")
+
+
+@app.post("/admin/providers/{name}/test")
+async def admin_test_provider(name: str, request: Request, db: Session = Depends(get_db)):
+    me, gate = admin_gate(request, db)
+    if gate:
+        return gate
+    try:
+        text = await ai_engine.chat(name, "只回四个字：连接正常", "你是连通性测试助手。")
+        msg = f"{ai_engine.SPECS[name]['display']} 连通正常，返回：{text.strip()[:40]}"
+        log_message(db, "AI 测试", f"管理员「{me.username}」测试 {name}：成功。", me)
+        db.commit()
+        return RedirectResponse(url="/admin/providers?ok=" + url_quote(msg), status_code=303)
+    except ai_engine.AIError as e:
+        log_message(db, "AI 测试", f"管理员「{me.username}」测试 {name}：失败 {e}", me)
+        db.commit()
+        return RedirectResponse(url="/admin/providers?err=" + url_quote(str(e)[:160]), status_code=303)
 
 
 @app.get("/admin/users", response_class=HTMLResponse)
