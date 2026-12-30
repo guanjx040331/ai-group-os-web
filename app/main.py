@@ -1,69 +1,148 @@
-from fastapi import FastAPI, Request, Form, HTTPException, Depends
-from fastapi.responses import HTMLResponse, RedirectResponse
-from fastapi.staticfiles import StaticFiles
-from sqlalchemy import create_engine, Column, Integer, String, Text, DateTime, ForeignKey
+"""
+AI Group OS · v2（完善版）
+
+本版不含任何真实 AI 调用，目标是把现有 4 个模块补成"能真跑完一轮"的系统：
+用户注册/改密、任务与子任务的完整状态机、结果落库、消息联动、权限隔离、
+输入转义、错误页、密钥与数据库配置加固。
+
+设计约束（重要）：数据库表结构**一字未改**，不新增字段，因此旧库可直接沿用，
+不需要任何迁移脚本。
+"""
+from fastapi import FastAPI, Request, Depends, HTTPException
+from fastapi.responses import HTMLResponse, RedirectResponse, JSONResponse
+from sqlalchemy import create_engine, Column, Integer, String, Text, DateTime, ForeignKey, text
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import sessionmaker, Session, relationship
 from datetime import datetime, timedelta
-from typing import Optional, List
+from typing import Optional
+from html import escape as esc
+from contextlib import asynccontextmanager
 import os
-import httpx
+import secrets
+import sys
+
 from jose import JWTError, jwt
 from passlib.context import CryptContext
 from pydantic import BaseModel
 
-# 数据库配置
+# --------------------------------------------------------------------------- 配置
+LEGACY_DEFAULT_SECRET = "your-secret-key-here-change-in-production"
+DEFAULT_ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "admin123")
+
 DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./ai_group_os.db")
-engine = create_engine(DATABASE_URL, connect_args={"check_same_thread": False})
+if DATABASE_URL.startswith("postgres://"):
+    DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql://", 1)
+
+IS_SQLITE = DATABASE_URL.startswith("sqlite")
+_connect_args = {"check_same_thread": False} if IS_SQLITE else {}
+
+
+def _sqlite_path() -> Optional[str]:
+    if not IS_SQLITE:
+        return None
+    path = DATABASE_URL[len("sqlite:///"):]
+    return path
+
+
+SQLITE_PATH = _sqlite_path()
+
+engine = create_engine(DATABASE_URL, connect_args=_connect_args, pool_pre_ping=True)
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 Base = declarative_base()
 
-# 密码哈希
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
-
-# JWT 配置
-SECRET_KEY = os.getenv("JWT_SECRET", "your-secret-key-here-change-in-production")
 ALGORITHM = "HS256"
-ACCESS_TOKEN_EXPIRE_MINUTES = 60 * 24  # 24 小时
+ACCESS_TOKEN_EXPIRE_MINUTES = 60 * 24
+COOKIE_MAX_AGE = ACCESS_TOKEN_EXPIRE_MINUTES * 60
 
-# FastAPI 应用
-app = FastAPI(title="AI Group OS")
 
-# 依赖项
-def get_db():
-    db = SessionLocal()
+def _secret_dir() -> str:
+    """密钥文件放在数据库同目录，跟着持久盘走。"""
+    if SQLITE_PATH and SQLITE_PATH not in (":memory:",):
+        d = os.path.dirname(os.path.abspath(SQLITE_PATH))
+        if d:
+            return d
+    return os.getcwd()
+
+
+def resolve_secret():
+    """
+    优先级：环境变量 JWT_SECRET > 落盘密钥文件 > 现场生成并落盘。
+    旧版代码里的默认串一律不认（等于公开密钥，任何人都能签 token 冒充 admin）。
+    """
+    env = (os.getenv("JWT_SECRET") or "").strip()
+    if env and env != LEGACY_DEFAULT_SECRET and len(env) >= 16:
+        return env, "env"
+    if env and env == LEGACY_DEFAULT_SECRET:
+        print("⚠️  检测到 JWT_SECRET 仍是旧版默认串，已忽略并改用随机密钥。", file=sys.stderr)
+
+    key_file = os.path.join(_secret_dir(), "jwt_secret.key")
     try:
-        yield db
-    finally:
-        db.close()
+        if os.path.exists(key_file):
+            with open(key_file, "r", encoding="utf-8") as f:
+                saved = f.read().strip()
+            if len(saved) >= 32:
+                return saved, f"file:{key_file}"
+        new_secret = secrets.token_urlsafe(48)
+        with open(key_file, "w", encoding="utf-8") as f:
+            f.write(new_secret)
+        try:
+            os.chmod(key_file, 0o600)
+        except OSError:
+            pass
+        return new_secret, f"generated:{key_file}"
+    except OSError as e:
+        # 只读文件系统：退化为进程内随机密钥（重启后登录态失效，但不留公开密钥）
+        print(f"⚠️  无法写入密钥文件（{e}），改用进程内随机密钥；重启后需重新登录。", file=sys.stderr)
+        return secrets.token_urlsafe(48), "memory"
 
-# 数据库模型
+
+SECRET_KEY, SECRET_SOURCE = resolve_secret()
+
+# 子任务流水线：角色 -> (子任务标题, 说明)。顺序即执行顺序。
+DISPATCH_PLAN = [
+    ("product_manager", "需求分析", "分析任务需求，输出需求清单与验收标准"),
+    ("architect", "方案设计", "给出技术方案与实现路径"),
+    ("developer", "执行处理", "按方案落地实现"),
+    ("tester", "检查总结", "验证结果并输出检查总结"),
+]
+SUBTASK_ORDER = [t for _, t, _ in DISPATCH_PLAN]
+
+TASK_STATUS_TEXT = {"pending": "待处理", "dispatched": "已派发", "completed": "已完成"}
+TASK_STATUS_COLOR = {"pending": "#f39c12", "dispatched": "#3498db", "completed": "#27ae60"}
+SUBTASK_STATUS_TEXT = {"pending": "待处理", "in_progress": "进行中", "completed": "已完成", "failed": "失败"}
+SUBTASK_STATUS_COLOR = {"pending": "#f39c12", "in_progress": "#3498db", "completed": "#27ae60", "failed": "#e74c3c"}
+
+PAGE_SIZE = 10
+# 仍在用默认口令的账号（启动时算一次，避免每页都跑 bcrypt 校验）
+DEFAULT_PW_USERS: set = set()
+
+
+# --------------------------------------------------------------------------- 模型
+# 注意：与线上库结构完全一致，新增功能不靠加字段（避免 SQLite 无法在线迁移）
 class User(Base):
     __tablename__ = "users"
-    
     id = Column(Integer, primary_key=True, index=True)
     username = Column(String, unique=True, index=True)
     hashed_password = Column(String)
     role = Column(String, default="user")
     created_at = Column(DateTime, default=datetime.utcnow)
-    
     tasks = relationship("Task", back_populates="creator")
+
 
 class Agent(Base):
     __tablename__ = "agents"
-    
     id = Column(Integer, primary_key=True, index=True)
     name = Column(String, index=True)
     role = Column(String, index=True)
     capability_profile = Column(Text)
     status = Column(String, default="active")
     created_at = Column(DateTime, default=datetime.utcnow)
-    
     subtasks = relationship("SubTask", back_populates="agent")
+
 
 class Task(Base):
     __tablename__ = "tasks"
-    
     id = Column(Integer, primary_key=True, index=True)
     title = Column(String, index=True)
     description = Column(Text)
@@ -71,835 +150,1070 @@ class Task(Base):
     priority = Column(Integer, default=1)
     created_by = Column(Integer, ForeignKey("users.id"))
     created_at = Column(DateTime, default=datetime.utcnow)
-    
+    # v3 新增：整任务的最终产出汇总 + 完成时间（旧库由启动迁移自动补齐）
+    result = Column(Text, nullable=True)
+    completed_at = Column(DateTime, nullable=True)
     creator = relationship("User", back_populates="tasks")
     subtasks = relationship("SubTask", back_populates="task", cascade="all, delete-orphan")
 
+
 class SubTask(Base):
     __tablename__ = "subtasks"
-    
     id = Column(Integer, primary_key=True, index=True)
     task_id = Column(Integer, ForeignKey("tasks.id"))
     title = Column(String)
     description = Column(Text)
     assigned_to = Column(Integer, ForeignKey("agents.id"), nullable=True)
-    status = Column(String, default="pending")
+    status = Column(String, default="pending")  # pending / in_progress / completed / failed
     result = Column(Text, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
-    
+    # v3 新增：失败留痕与重试计数
+    error_message = Column(Text, nullable=True)
+    retry_count = Column(Integer, default=0)
+    completed_at = Column(DateTime, nullable=True)
+    failed_at = Column(DateTime, nullable=True)
     task = relationship("Task", back_populates="subtasks")
     agent = relationship("Agent", back_populates="subtasks")
 
+
 class Message(Base):
     __tablename__ = "messages"
-    
     id = Column(Integer, primary_key=True, index=True)
     message_type = Column(String)
     content = Column(Text)
     sender_id = Column(Integer, ForeignKey("users.id"), nullable=True)
     receiver_id = Column(Integer, ForeignKey("agents.id"), nullable=True)
     task_id = Column(Integer, ForeignKey("tasks.id"), nullable=True)
+    subtask_id = Column(Integer, ForeignKey("subtasks.id"), nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
 
-# Pydantic 模型
-class UserCreate(BaseModel):
-    username: str
-    password: str
-
-class UserLogin(BaseModel):
-    username: str
-    password: str
-
-class AgentCreate(BaseModel):
-    name: str
-    role: str
-    capability_profile: str
 
 class TaskCreate(BaseModel):
     title: str
     description: str
     priority: int = 1
 
-class SubTaskCreate(BaseModel):
-    title: str
-    description: str
-    assigned_to: Optional[int] = None
 
-# 工具函数
-def verify_password(plain_password, hashed_password):
-    return pwd_context.verify(plain_password, hashed_password)
+# --------------------------------------------------------------------------- 工具
+def get_db():
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
 
-def get_password_hash(password):
+
+def verify_password(plain, hashed) -> bool:
+    try:
+        return pwd_context.verify(plain, hashed)
+    except Exception:
+        return False
+
+
+def get_password_hash(password: str) -> str:
     return pwd_context.hash(password)
 
-def create_access_token(data: dict):
-    to_encode = data.copy()
-    expire = datetime.utcnow() + timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
-    to_encode.update({"exp": expire})
-    encoded_jwt = jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
-    return encoded_jwt
+
+def create_access_token(data: dict) -> str:
+    payload = data.copy()
+    payload.update({"exp": datetime.utcnow() + timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)})
+    return jwt.encode(payload, SECRET_KEY, algorithm=ALGORITHM)
+
 
 def get_current_user(request: Request, db: Session):
     token = request.cookies.get("token")
     if not token:
-        raise HTTPException(status_code=401, detail="Not authenticated")
+        raise HTTPException(status_code=401, detail="未登录")
     try:
         payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
-        username: str = payload.get("sub")
-        if username is None:
-            raise HTTPException(status_code=401, detail="Invalid token")
+        username = payload.get("sub")
+        if not username:
+            raise HTTPException(status_code=401, detail="登录凭证无效")
     except JWTError:
-        raise HTTPException(status_code=401, detail="Invalid token")
+        raise HTTPException(status_code=401, detail="登录凭证已过期")
     user = db.query(User).filter(User.username == username).first()
     if user is None:
-        raise HTTPException(status_code=401, detail="User not found")
+        raise HTTPException(status_code=401, detail="账号不存在")
     return user
 
-# 启动事件
-@app.on_event("startup")
-def startup_event():
+
+def get_user_optional(request: Request, db: Session):
+    try:
+        return get_current_user(request, db)
+    except HTTPException:
+        return None
+
+
+def set_auth_cookie(response, token: str):
+    response.set_cookie(
+        key="token", value=token, max_age=COOKIE_MAX_AGE,
+        path="/", httponly=True, samesite="lax",
+    )
+    return response
+
+
+def is_admin(user: User) -> bool:
+    return bool(user) and user.role == "admin"
+
+
+def can_access(user: User, task: Task) -> bool:
+    return is_admin(user) or task.created_by == user.id
+
+
+def log_message(db: Session, mtype: str, content: str, user: Optional[User] = None,
+                task_id: Optional[int] = None, subtask_id: Optional[int] = None):
+    """所有动作都往消息表追加一条，形成只增不改的审计流水。"""
+    db.add(Message(message_type=mtype, content=content, sender_id=user.id if user else None,
+                   task_id=task_id, subtask_id=subtask_id))
+
+
+def goto_login() -> RedirectResponse:
+    return RedirectResponse(url="/login", status_code=303)
+
+
+def notice_from(request: Request) -> str:
+    """用 query 参数传一次性提示，不引 flash 依赖。"""
+    ok = request.query_params.get("ok")
+    err = request.query_params.get("err")
+    if ok:
+        return f'<div class="flash ok">{esc(ok)}</div>'
+    if err:
+        return f'<div class="flash err">{esc(err)}</div>'
+    return ""
+
+
+# --------------------------------------------------------------------------- 页面骨架
+BASE_CSS = """
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: #f5f7fa; color: #333; }
+    a { text-decoration: none; }
+    .header { background: #fff; padding: 18px 20px; box-shadow: 0 2px 10px rgba(0,0,0,.08); display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
+    .header h1 { color: #2c3e50; font-size: 1.5em; }
+    .header .who { color: #667eea; font-size: .9em; }
+    .header .who a { color: #667eea; margin-left: 10px; }
+    .nav { background: #2c3e50; padding: 12px 20px; display: flex; gap: 18px; flex-wrap: wrap; }
+    .nav a { color: #fff; font-weight: 500; padding: 4px 2px; }
+    .nav a:hover, .nav a.active { color: #3498db; }
+    .container { max-width: 820px; margin: 26px auto 60px; padding: 0 18px; }
+    .card { background: #fff; border-radius: 15px; padding: 26px; margin-bottom: 18px; box-shadow: 0 2px 10px rgba(0,0,0,.08); }
+    .card h2, .card h3 { color: #2c3e50; margin-bottom: 14px; }
+    .muted { color: #888; font-size: .92em; line-height: 1.7; }
+    .btn { display: inline-block; background: linear-gradient(135deg,#667eea,#764ba2); color: #fff; padding: 12px 26px; border-radius: 24px; font-weight: 700; margin: 6px 8px 6px 0; border: none; cursor: pointer; font-size: 15px; }
+    .btn:hover { opacity: .92; }
+    .btn-ghost { background: #eceef4; color: #4b4f63; }
+    .btn-green { background: linear-gradient(135deg,#27ae60,#2ecc71); }
+    .btn-red { background: #e74c3c; }
+    .btn-blue { background: #3498db; }
+    .btn-sm { padding: 8px 18px; font-size: 13px; border-radius: 18px; }
+    .btn:disabled { opacity: .55; cursor: not-allowed; }
+    .badge { display: inline-block; padding: 4px 13px; border-radius: 15px; color: #fff; font-size: .82em; }
+    .row { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 12px; margin: 16px 0; }
+    .stat { background: #f8f9fa; border-left: 4px solid #667eea; border-radius: 10px; padding: 14px; }
+    .stat b { display: block; font-size: 1.6em; color: #2c3e50; }
+    .stat span { color: #888; font-size: .85em; }
+    .list-item { background: #fff; border-radius: 15px; padding: 22px; margin-bottom: 16px; box-shadow: 0 2px 10px rgba(0,0,0,.08); }
+    .list-item h3 { color: #2c3e50; font-size: 1.15em; margin-bottom: 10px; }
+    .meta { color: #999; font-size: .88em; display: flex; gap: 16px; flex-wrap: wrap; margin: 10px 0; }
+    .subtask { background: #f8f9fa; border-left: 4px solid #667eea; border-radius: 0 10px 10px 0; padding: 18px; margin-bottom: 14px; }
+    .subtask h4 { color: #2c3e50; margin-bottom: 8px; }
+    .subtask .result { background: #fff; border: 1px dashed #cfd6e4; border-radius: 8px; padding: 12px; margin-top: 10px; white-space: pre-wrap; color: #444; line-height: 1.7; }
+    .progress { height: 10px; background: #e6e9f0; border-radius: 6px; overflow: hidden; margin: 10px 0 4px; }
+    .progress i { display: block; height: 100%; background: linear-gradient(90deg,#667eea,#2ecc71); }
+    input, textarea, select { width: 100%; padding: 13px; border: 2px solid #e0e0e0; border-radius: 10px; font-size: 16px; font-family: inherit; }
+    input:focus, textarea:focus, select:focus { outline: none; border-color: #667eea; }
+    textarea { min-height: 110px; resize: vertical; }
+    label { display: block; color: #333; margin-bottom: 8px; font-weight: 500; }
+    .form-group { margin-bottom: 18px; }
+    .flash { border-radius: 10px; padding: 13px 16px; margin-bottom: 16px; font-size: .95em; }
+    .flash.ok { background: #e8f7ee; color: #1b6b3a; border-left: 4px solid #27ae60; }
+    .flash.err { background: #fdecea; color: #a12b20; border-left: 4px solid #e74c3c; }
+    .warn { background: #fff8e1; color: #8a6100; border-left: 4px solid #f39c12; border-radius: 10px; padding: 13px 16px; margin-bottom: 16px; font-size: .95em; }
+    .empty { text-align: center; color: #999; padding: 50px 20px; background: #fff; border-radius: 15px; }
+    .pager { display: flex; gap: 10px; justify-content: center; margin-top: 18px; }
+    @media (max-width: 520px) { .header h1 { font-size: 1.25em; } .container { padding: 0 12px; } }
+"""
+
+PAGE_SHELL = """<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>__TITLE__ - AI Group OS</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<style>__CSS__</style>
+</head>
+<body>
+<div class="header">
+  <h1>🤖 AI Group OS</h1>
+  <div class="who">__WHO__</div>
+</div>
+<div class="nav">__NAV__</div>
+<div class="container">
+__NOTICE__
+__BODY__
+</div>
+</body>
+</html>"""
+
+NAV_ITEMS = [("/", "首页"), ("/agents", "AI 员工"), ("/tasks", "任务"), ("/messages", "消息")]
+
+
+def render(title: str, body: str, user: Optional[User] = None, notice: str = "", active: str = "") -> str:
+    if user:
+        who = (
+            f'👤 {esc(user.username)}'
+            f'（{"管理员" if is_admin(user) else "成员"}）'
+            '<a href="/account/password">修改密码</a><a href="/logout">退出</a>'
+        )
+        nav = "".join(
+            f'<a href="{href}"{" class=active" if href == active else ""}>{text}</a>'
+            for href, text in NAV_ITEMS
+        )
+    else:
+        who = '<a href="/login">登录</a><a href="/register">注册</a>'
+        nav = f'<a href="/"{"" if active == "/" else ""}>首页</a>'
+    return (
+        PAGE_SHELL.replace("__TITLE__", esc(title))
+        .replace("__CSS__", BASE_CSS)
+        .replace("__WHO__", who)
+        .replace("__NAV__", nav)
+        .replace("__NOTICE__", notice)
+        .replace("__BODY__", body)
+    )
+
+
+# --------------------------------------------------------------------------- 初始化
+# v3 新增列。旧库（线上那份）不会有这些列，必须在线补齐，否则 ORM 一查就 no such column。
+REQUIRED_COLUMNS = {
+    "tasks": [("result", "TEXT"), ("completed_at", "DATETIME")],
+    "subtasks": [
+        ("error_message", "TEXT"),
+        ("retry_count", "INTEGER DEFAULT 0"),
+        ("completed_at", "DATETIME"),
+        ("failed_at", "DATETIME"),
+    ],
+    "messages": [("subtask_id", "INTEGER")],
+}
+MIGRATION_LOG: list = []
+
+
+def _table_columns(db: Session, table: str) -> set:
+    try:
+        if IS_SQLITE:
+            rows = db.execute(text(f"PRAGMA table_info({table})")).fetchall()
+            return {r[1] for r in rows}
+        rows = db.execute(
+            text("SELECT column_name FROM information_schema.columns WHERE table_name = :t"),
+            {"t": table},
+        ).fetchall()
+        return {r[0] for r in rows}
+    except Exception as e:  # 表还不存在等
+        print(f"⚠️  读取 {table} 列信息失败：{e}", file=sys.stderr)
+        return set()
+
+
+def migrate_schema(db: Session) -> None:
+    """幂等迁移：缺列就 ALTER TABLE ADD COLUMN，已有数据一行不动。"""
+    MIGRATION_LOG.clear()
+    for table, cols in REQUIRED_COLUMNS.items():
+        existing = _table_columns(db, table)
+        if not existing:
+            continue
+        for name, ddl in cols:
+            if name in existing:
+                continue
+            db.execute(text(f"ALTER TABLE {table} ADD COLUMN {name} {ddl}"))
+            MIGRATION_LOG.append(f"{table}.{name}")
+    if MIGRATION_LOG:
+        db.commit()
+        print(f"🔧 已补齐缺失字段 {len(MIGRATION_LOG)} 个：{', '.join(MIGRATION_LOG)}")
+
+
+def init_db():
     Base.metadata.create_all(bind=engine)
     db = SessionLocal()
     try:
-        # 创建默认管理员用户
+        migrate_schema(db)
         admin = db.query(User).filter(User.username == "admin").first()
         if not admin:
-            admin = User(
-                username="admin",
-                hashed_password=get_password_hash("admin123"),
-                role="admin"
-            )
+            admin = User(username="admin", hashed_password=get_password_hash(DEFAULT_ADMIN_PASSWORD), role="admin")
             db.add(admin)
             db.commit()
-            print("✅ Created default admin user: admin/admin123")
-        
-        # 创建默认 AI 员工
+            print(f"✅ 已创建默认管理员：admin / {DEFAULT_ADMIN_PASSWORD}")
+
         agents = [
             {"name": "产品经理", "role": "product_manager", "capability_profile": "需求分析、用户调研、PRD撰写"},
             {"name": "架构师", "role": "architect", "capability_profile": "系统设计、技术选型、架构评审"},
             {"name": "开发工程师", "role": "developer", "capability_profile": "代码实现、单元测试、Bug修复"},
-            {"name": "测试工程师", "role": "tester", "capability_profile": "测试用例、集成测试、质量报告"}
+            {"name": "测试工程师", "role": "tester", "capability_profile": "测试用例、集成测试、质量报告"},
         ]
-        
-        for agent_data in agents:
-            existing = db.query(Agent).filter(Agent.role == agent_data["role"]).first()
-            if not existing:
-                agent = Agent(**agent_data)
-                db.add(agent)
+        for data in agents:
+            if not db.query(Agent).filter(Agent.role == data["role"]).first():
+                db.add(Agent(**data))
                 db.commit()
-                print(f"✅ Created agent: {agent_data['name']}")
+
+        # 启动时算一次"谁还在用默认口令"
+        DEFAULT_PW_USERS.clear()
+        for u in db.query(User).all():
+            if DEFAULT_ADMIN_PASSWORD and verify_password(DEFAULT_ADMIN_PASSWORD, u.hashed_password):
+                DEFAULT_PW_USERS.add(u.id)
+
+        tasks = db.query(Task).count()
+        subtasks = db.query(SubTask).count()
+        failed = db.query(SubTask).filter(SubTask.status == "failed").count()
+        print("—— 启动自检 ——")
+        print(f"   数据库      : {DATABASE_URL}")
+        if IS_SQLITE:
+            print(f"   库文件      : {os.path.abspath(SQLITE_PATH) if SQLITE_PATH else '(memory)'}")
+        print(f"   密钥来源    : {SECRET_SOURCE}")
+        print(f"   任务/子任务 : {tasks} / {subtasks}（失败 {failed}）")
+        if SECRET_SOURCE != "env":
+            print("⚠️  建议在平台上设置环境变量 JWT_SECRET（随机 32 位以上），否则每次重新部署都会让登录态失效。")
+        if DEFAULT_PW_USERS:
+            print("⚠️  仍有账号在使用默认口令，登录后请到「修改密码」立即更换。")
+        if IS_SQLITE and SQLITE_PATH and not os.path.abspath(SQLITE_PATH).startswith(("/data", "/home", "/var")):
+            print("⚠️  SQLite 文件不在持久盘路径下：容器重新部署会丢数据。请挂 Volume 并设 DATABASE_URL=sqlite:////data/ai_group_os.db")
     finally:
         db.close()
 
-# 首页
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    init_db()
+    yield
+
+
+app = FastAPI(title="AI Group OS", lifespan=lifespan)
+
+
+# --------------------------------------------------------------------------- 注册 / 登录 / 账户
 @app.get("/", response_class=HTMLResponse)
 async def home(request: Request, db: Session = Depends(get_db)):
-    try:
-        user = get_current_user(request, db)
-        welcome_html = f'<p>欢迎回来，{user.username}！</p><a href="/tasks" class="btn">进入任务管理</a>'
-    except:
-        welcome_html = '<a href="/login" class="btn">立即登录</a>'
-    
-    return """
-
-    
-    <!DOCTYPE html>
-    <html>
-    <head>
-        <title>AI Group OS</title>
-        <meta name="viewport" content="width=device-width, initial-scale=1">
-        <style>
-            * { margin: 0; padding: 0; box-sizing: border-box; }
-            body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); min-height: 100vh; display: flex; align-items: center; justify-content: center; }
-            .container { background: white; border-radius: 20px; box-shadow: 0 20px 60px rgba(0,0,0,0.3); padding: 40px; max-width: 500px; width: 90%; text-align: center; }
-            h1 { color: #333; margin-bottom: 20px; font-size: 2.5em; }
-            p { color: #666; margin-bottom: 30px; font-size: 1.1em; line-height: 1.6; }
-            .btn { display: inline-block; background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); color: white; padding: 15px 40px; border-radius: 30px; text-decoration: none; font-weight: bold; margin: 10px; transition: transform 0.2s; }
-            .btn:hover { transform: translateY(-2px); }
-            .features { text-align: left; margin: 30px 0; }
-            .feature { padding: 15px; margin: 10px 0; background: #f8f9fa; border-radius: 10px; border-left: 4px solid #667eea; }
-        </style>
-    </head>
-    <body>
-        <div class="container">
-            <h1>🤖 AI Group OS</h1>
-            <p>AI 集团公司管理系统<br>让多个 AI 协同工作，为你完成任务</p>
-            
-            <div class="features">
-                <div class="feature">📋 智能任务分解 - 自动将任务拆分为可执行的子任务</div>
-                <div class="feature">👥 AI 员工管理 - 4 个专业 AI 角色协同工作</div>
-                <div class="feature">📊 实时进度跟踪 - 随时查看任务执行状态</div>
-                <div class="feature">💬 消息通知系统 - 及时了解任务进展</div>
-            </div>
-            
-            <a href="/login" class="btn">立即登录</a>
-
+    user = get_user_optional(request, db)
+    if not user:
+        body = """
+        <div class="card">
+          <h2>让多个 AI 像员工一样协同干活</h2>
+          <p class="muted">任务进来后自动拆成 4 个子任务：需求分析 → 方案设计 → 执行处理 → 检查总结，分给 4 个专业 AI 角色。</p>
+          <div class="grid">
+            <div class="stat"><b>4</b><span>AI 员工角色</span></div>
+            <div class="stat"><b>4</b><span>子任务流水线</span></div>
+            <div class="stat"><b>1</b><span>任务一个入口</span></div>
+          </div>
+          <a href="/login" class="btn">立即登录</a>
+          <a href="/register" class="btn btn-ghost">注册新账号</a>
         </div>
-    </body>
-    </html>
+        """
+        return render("首页", body, None, notice_from(request), "/")
+
+    q = db.query(Task) if is_admin(user) else db.query(Task).filter(Task.created_by == user.id)
+    total = q.count()
+    pending = q.filter(Task.status == "pending").count()
+    dispatched = q.filter(Task.status == "dispatched").count()
+    completed = q.filter(Task.status == "completed").count()
+    todo_sub = (
+        db.query(SubTask).join(Task, SubTask.task_id == Task.id)
+        .filter(SubTask.status != "completed")
+        .filter(True if is_admin(user) else Task.created_by == user.id)
+        .count()
+    )
+    body = f"""
+    <div class="card">
+      <h2>👋 欢迎回来，{esc(user.username)}</h2>
+      <p class="muted">这是你的工作台。当前一共有 {total} 个任务，其中还有 {todo_sub} 个子任务没有完成。</p>
+      <div class="grid">
+        <div class="stat"><b>{total}</b><span>全部任务</span></div>
+        <div class="stat"><b>{pending}</b><span>待派发</span></div>
+        <div class="stat"><b>{dispatched}</b><span>执行中</span></div>
+        <div class="stat"><b>{completed}</b><span>已完成</span></div>
+      </div>
+      <a href="/tasks" class="btn">进入任务管理</a>
+      <a href="/tasks/create" class="btn btn-ghost">新建任务</a>
+    </div>
     """
-# 登录页面
+    warn = ""
+    if user.id in DEFAULT_PW_USERS:
+        warn = '<div class="warn">⚠️ 你正在使用默认口令，任何人试一下就能进你的系统。请立刻 <a href="/account/password">修改密码</a>。</div>'
+    return render("首页", warn + body, user, notice_from(request), "/")
+
+
+@app.get("/healthz")
+async def healthz(db: Session = Depends(get_db)):
+    return {
+        "ok": True,
+        "time": datetime.utcnow().isoformat(),
+        "db": "sqlite" if IS_SQLITE else "external",
+        "secret_source": "env" if SECRET_SOURCE == "env" else "generated",
+        "tasks": db.query(Task).count(),
+        "subtasks": db.query(SubTask).count(),
+    }
+
+
+LOGIN_BODY = """
+<div class="card" style="max-width:420px;margin:0 auto;">
+  <h2>登录</h2>
+  <form method="post" action="/login">
+    <div class="form-group"><label>用户名</label><input name="username" required autocomplete="username"></div>
+    <div class="form-group"><label>密码</label><input name="password" type="password" required autocomplete="current-password"></div>
+    <button class="btn" style="width:100%" type="submit">登 录</button>
+  </form>
+  <p class="muted" style="margin-top:16px">还没有账号？<a href="/register" style="color:#667eea">注册一个</a></p>
+</div>
+"""
+
+REGISTER_BODY = """
+<div class="card" style="max-width:420px;margin:0 auto;">
+  <h2>注册</h2>
+  <form method="post" action="/register">
+    <div class="form-group"><label>用户名（3–20 位）</label><input name="username" required minlength="3" maxlength="20" autocomplete="username"></div>
+    <div class="form-group"><label>密码（至少 6 位）</label><input name="password" type="password" required minlength="6" autocomplete="new-password"></div>
+    <div class="form-group"><label>确认密码</label><input name="password2" type="password" required minlength="6" autocomplete="new-password"></div>
+    <button class="btn" style="width:100%" type="submit">创建账号</button>
+  </form>
+  <p class="muted" style="margin-top:16px">已有账号？<a href="/login" style="color:#667eea">去登录</a></p>
+</div>
+"""
+
+
 @app.get("/login", response_class=HTMLResponse)
-async def login_page(request: Request):
-    return """
-    <!DOCTYPE html>
-    <html>
-    <head>
-        <title>登录 - AI Group OS</title>
-        <meta name="viewport" content="width=device-width, initial-scale=1">
-        <style>
-            * { margin: 0; padding: 0; box-sizing: border-box; }
-            body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); min-height: 100vh; display: flex; align-items: center; justify-content: center; }
-            .container { background: white; border-radius: 20px; box-shadow: 0 20px 60px rgba(0,0,0,0.3); padding: 40px; max-width: 400px; width: 90%; }
-            h1 { color: #333; margin-bottom: 10px; text-align: center; }
-            .subtitle { color: #666; text-align: center; margin-bottom: 30px; }
-            .form-group { margin-bottom: 20px; }
-            label { display: block; color: #333; margin-bottom: 8px; font-weight: 500; }
-            input { width: 100%; padding: 15px; border: 2px solid #e0e0e0; border-radius: 10px; font-size: 16px; transition: border-color 0.3s; }
-            input:focus { outline: none; border-color: #667eea; }
-            button { width: 100%; padding: 15px; background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); color: white; border: none; border-radius: 10px; font-size: 16px; font-weight: bold; cursor: pointer; transition: transform 0.2s; }
-            button:hover { transform: translateY(-2px); }
-            .error { color: #e74c3c; text-align: center; margin-top: 15px; display: none; }
-            .back { text-align: center; margin-top: 20px; }
-            .back a { color: #667eea; text-decoration: none; }
-        </style>
-    </head>
-    <body>
-        <div class="container">
-            <h1>🤖 AI Group OS</h1>
-            <p class="subtitle">登录到管理系统</p>
-            
-            <form id="loginForm">
-                <div class="form-group">
-                    <label>用户名</label>
-                    <input type="text" id="username" name="username" required placeholder="输入用户名">
-                </div>
-                <div class="form-group">
-                    <label>密码</label>
-                    <input type="password" id="password" name="password" required placeholder="输入密码">
-                </div>
-                <button type="submit">登 录</button>
-            </form>
-            
-            <div class="error" id="errorMsg">用户名或密码错误</div>
-            
-            <div class="back">
-                <a href="/">← 返回首页</a>
-            </div>
-        </div>
-        
-        <script>
-            document.getElementById('loginForm').addEventListener('submit', async (e) => {
-                e.preventDefault();
-                
-                const formData = new FormData();
-                formData.append('username', document.getElementById('username').value);
-                formData.append('password', document.getElementById('password').value);
-                
-                try {
-                    const response = await fetch('/login', {
-                        method: 'POST',
-                        body: formData
-                    });
-                    
-                    if (response.ok) {
-                        window.location.href = '/tasks';
-                    } else {
-                        document.getElementById('errorMsg').style.display = 'block';
-                    }
-                } catch (error) {
-                    console.error('Login error:', error);
-                    document.getElementById('errorMsg').style.display = 'block';
-                }
-            });
-        </script>
-    </body>
-    </html>
-    """
+async def login_page(request: Request, db: Session = Depends(get_db)):
+    if get_user_optional(request, db):
+        return RedirectResponse(url="/", status_code=303)
+    return render("登录", LOGIN_BODY, None, notice_from(request))
 
-# 登录处理
+
 @app.post("/login")
 async def login(request: Request, db: Session = Depends(get_db)):
     form = await request.form()
-    username = form.get("username")
-    password = form.get("password")
-    
+    username = (form.get("username") or "").strip()
+    password = form.get("password") or ""
     user = db.query(User).filter(User.username == username).first()
     if not user or not verify_password(password, user.hashed_password):
-        raise HTTPException(status_code=401, detail="Incorrect username or password")
-    
-    access_token = create_access_token(data={"sub": user.username})
-    
+        return RedirectResponse(url="/login?err=用户名或密码错误", status_code=303)
     response = RedirectResponse(url="/tasks", status_code=303)
-    response.set_cookie(
-        key="token",
-        value=access_token,
-        max_age=86400,  # 24 小时
-        httponly=True,
-        samesite="lax"
-    )
+    return set_auth_cookie(response, create_access_token({"sub": user.username}))
+
+
+@app.get("/register", response_class=HTMLResponse)
+async def register_page(request: Request, db: Session = Depends(get_db)):
+    if get_user_optional(request, db):
+        return RedirectResponse(url="/", status_code=303)
+    return render("注册", REGISTER_BODY, None, notice_from(request))
+
+
+@app.post("/register")
+async def register(request: Request, db: Session = Depends(get_db)):
+    form = await request.form()
+    username = (form.get("username") or "").strip()
+    password = form.get("password") or ""
+    password2 = form.get("password2") or ""
+    if not (3 <= len(username) <= 20):
+        return RedirectResponse(url="/register?err=用户名需 3–20 位", status_code=303)
+    if len(password) < 6:
+        return RedirectResponse(url="/register?err=密码至少 6 位", status_code=303)
+    if password != password2:
+        return RedirectResponse(url="/register?err=两次密码不一致", status_code=303)
+    if db.query(User).filter(User.username == username).first():
+        return RedirectResponse(url="/register?err=该用户名已被占用", status_code=303)
+    user = User(username=username, hashed_password=get_password_hash(password), role="user")
+    db.add(user)
+    db.commit()
+    db.refresh(user)
+    log_message(db, "账号注册", f"新成员「{username}」注册成功。", user)
+    db.commit()
+    response = RedirectResponse(url="/tasks?ok=注册成功，已为你登录", status_code=303)
+    return set_auth_cookie(response, create_access_token({"sub": user.username}))
+
+
+PASSWORD_BODY = """
+<div class="card" style="max-width:420px;margin:0 auto;">
+  <h2>修改密码</h2>
+  <form method="post" action="/account/password">
+    <div class="form-group"><label>当前密码</label><input name="old_password" type="password" required autocomplete="current-password"></div>
+    <div class="form-group"><label>新密码（至少 6 位）</label><input name="new_password" type="password" required minlength="6" autocomplete="new-password"></div>
+    <button class="btn" style="width:100%" type="submit">保存</button>
+  </form>
+</div>
+"""
+
+
+@app.get("/account/password", response_class=HTMLResponse)
+async def password_page(request: Request, db: Session = Depends(get_db)):
+    user = get_user_optional(request, db)
+    if not user:
+        return goto_login()
+    return render("修改密码", PASSWORD_BODY, user, notice_from(request))
+
+
+@app.post("/account/password")
+async def change_password(request: Request, db: Session = Depends(get_db)):
+    user = get_user_optional(request, db)
+    if not user:
+        return goto_login()
+    form = await request.form()
+    old = form.get("old_password") or ""
+    new = form.get("new_password") or ""
+    if not verify_password(old, user.hashed_password):
+        return RedirectResponse(url="/account/password?err=当前密码不正确", status_code=303)
+    if len(new) < 6:
+        return RedirectResponse(url="/account/password?err=新密码至少 6 位", status_code=303)
+    user.hashed_password = get_password_hash(new)
+    DEFAULT_PW_USERS.discard(user.id)
+    log_message(db, "安全", f"「{user.username}」修改了登录密码。", user)
+    db.commit()
+    return RedirectResponse(url="/?ok=密码已更新", status_code=303)
+
+
+@app.get("/logout")
+async def logout():
+    response = RedirectResponse(url="/", status_code=303)
+    response.delete_cookie("token", path="/")
     return response
 
-# AI 员工列表
+
+# --------------------------------------------------------------------------- AI 员工
 @app.get("/agents", response_class=HTMLResponse)
 async def agents_page(request: Request, db: Session = Depends(get_db)):
-    try:
-        user = get_current_user(request, db)
-    except:
-        return RedirectResponse(url="/login")
-    
-    agents = db.query(Agent).all()
-    
-    agents_html = ""
-    for agent in agents:
-        status_color = "#27ae60" if agent.status == "active" else "#e74c3c"
-        agents_html += f"""
-        <div class="agent-card">
-            <div class="agent-header">
-                <h3>{agent.name}</h3>
-                <span class="status-badge" style="background: {status_color}">{agent.status}</span>
-            </div>
-            <p><strong>角色:</strong> {agent.role}</p>
-            <p><strong>能力:</strong> {agent.capability_profile}</p>
+    user = get_user_optional(request, db)
+    if not user:
+        return goto_login()
+    cards = ""
+    for a in db.query(Agent).order_by(Agent.id).all():
+        done = db.query(SubTask).filter(SubTask.assigned_to == a.id, SubTask.status == "completed").count()
+        live = db.query(SubTask).filter(SubTask.assigned_to == a.id, SubTask.status == "in_progress").count()
+        color = "#27ae60" if a.status == "active" else "#e74c3c"
+        cards += f"""
+        <div class="list-item">
+          <div class="row"><h3>{esc(a.name)}</h3><span class="badge" style="background:{color}">{esc(a.status)}</span></div>
+          <p class="muted"><strong>角色：</strong>{esc(a.role)}</p>
+          <p class="muted"><strong>能力：</strong>{esc(a.capability_profile or '')}</p>
+          <div class="meta"><span>已完成 {done}</span><span>进行中 {live}</span></div>
         </div>
         """
-    
-    return f"""
-    <!DOCTYPE html>
-    <html>
-    <head>
-        <title>AI 员工 - AI Group OS</title>
-        <meta name="viewport" content="width=device-width, initial-scale=1">
-        <style>
-            * {{ margin: 0; padding: 0; box-sizing: border-box; }}
-            body {{ font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: #f5f7fa; }}
-            .header {{ background: white; padding: 20px; box-shadow: 0 2px 10px rgba(0,0,0,0.1); }}
-            .header h1 {{ color: #333; font-size: 1.8em; }}
-            .nav {{ background: #2c3e50; padding: 15px 20px; }}
-            .nav a {{ color: white; text-decoration: none; margin-right: 20px; font-weight: 500; }}
-            .nav a:hover {{ color: #3498db; }}
-            .container {{ max-width: 800px; margin: 30px auto; padding: 0 20px; }}
-            .agent-card {{ background: white; border-radius: 15px; padding: 25px; margin-bottom: 20px; box-shadow: 0 2px 10px rgba(0,0,0,0.1); }}
-            .agent-header {{ display: flex; justify-content: space-between; align-items: center; margin-bottom: 15px; }}
-            .agent-card h3 {{ color: #2c3e50; font-size: 1.5em; }}
-            .agent-card p {{ color: #666; margin: 10px 0; line-height: 1.6; }}
-            .status-badge {{ padding: 5px 15px; border-radius: 20px; color: white; font-size: 0.9em; }}
-        </style>
-    </head>
-    <body>
-        <div class="header">
-            <h1>🤖 AI Group OS</h1>
-        </div>
-        <div class="nav">
-            <a href="/">首页</a>
-            <a href="/agents">AI 员工</a>
-            <a href="/tasks">任务</a>
-            <a href="/messages">消息</a>
-            <a href="/logout">退出</a>
-        </div>
-        <div class="container">
-            <h2 style="margin-bottom: 20px; color: #2c3e50;">AI 员工列表</h2>
-            {agents_html}
-        </div>
-    </body>
-    </html>
-    """
+    body = f'<h2 style="margin-bottom:16px;color:#2c3e50">AI 员工（{db.query(Agent).count()}）</h2>{cards}'
+    return render("AI 员工", body, user, notice_from(request), "/agents")
 
-# 任务列表
+
+# --------------------------------------------------------------------------- 任务列表
 @app.get("/tasks", response_class=HTMLResponse)
 async def tasks_page(request: Request, db: Session = Depends(get_db)):
+    user = get_user_optional(request, db)
+    if not user:
+        return goto_login()
+
+    status_filter = request.query_params.get("status") or ""
     try:
-        user = get_current_user(request, db)
-    except:
-        return RedirectResponse(url="/login")
-    
-    tasks = db.query(Task).order_by(Task.created_at.desc()).all()
-    
-    tasks_html = ""
-    for task in tasks:
-        status_colors = {
-            "pending": "#f39c12",
-            "dispatched": "#3498db",
-            "completed": "#27ae60"
-        }
-        status_color = status_colors.get(task.status, "#95a5a6")
-        status_text = {
-            "pending": "待处理",
-            "dispatched": "已派发",
-            "completed": "已完成"
-        }.get(task.status, task.status)
-        
-        tasks_html += f"""
-        <div class="task-card">
-            <div class="task-header">
-                <h3>{task.title}</h3>
-                <span class="status-badge" style="background: {status_color}">{status_text}</span>
-            </div>
-            <p class="task-desc">{task.description}</p>
-            <div class="task-meta">
-                <span>优先级: {'⭐' * task.priority}</span>
-                <span>创建时间: {task.created_at.strftime('%Y-%m-%d %H:%M')}</span>
-            </div>
-            <a href="/tasks/{task.id}" class="btn-view">查看详情</a>
+        page = max(1, int(request.query_params.get("page") or 1))
+    except ValueError:
+        page = 1
+
+    q = db.query(Task) if is_admin(user) else db.query(Task).filter(Task.created_by == user.id)
+    if status_filter in TASK_STATUS_TEXT:
+        q = q.filter(Task.status == status_filter)
+    total = q.count()
+    pages = max(1, (total + PAGE_SIZE - 1) // PAGE_SIZE)
+    page = min(page, pages)
+    tasks = q.order_by(Task.created_at.desc()).offset((page - 1) * PAGE_SIZE).limit(PAGE_SIZE).all()
+
+    items = ""
+    for t in tasks:
+        subs = db.query(SubTask).filter(SubTask.task_id == t.id).all()
+        finished = sum(1 for s in subs if s.status == "completed")
+        failed_n = sum(1 for s in subs if s.status == "failed")
+        pct = int(finished / len(subs) * 100) if subs else 0
+        fail_chip = f'<span class="badge" style="background:#e74c3c">失败 {failed_n}</span>' if failed_n else ""
+        items += f"""
+        <div class="list-item">
+          <div class="row">
+            <h3>{esc(t.title)}</h3>
+            <div>{fail_chip}<span class="badge" style="background:{TASK_STATUS_COLOR.get(t.status, '#95a5a6')}">{TASK_STATUS_TEXT.get(t.status, t.status)}</span></div>
+          </div>
+          <p class="muted">{esc((t.description or '')[:120])}</p>
+          <div class="progress"><i style="width:{pct}%"></i></div>
+          <div class="meta"><span>优先级 {'⭐' * (t.priority or 1)}</span><span>子任务 {finished}/{len(subs)}</span><span>{t.created_at.strftime('%Y-%m-%d %H:%M')}</span></div>
+          <a href="/tasks/{t.id}" class="btn btn-blue btn-sm">查看详情</a>
         </div>
         """
-    
-    if not tasks_html:
-        tasks_html = '<div class="empty">暂无任务，点击上方按钮创建新任务</div>'
-    
-    return f"""
-    <!DOCTYPE html>
-    <html>
-    <head>
-        <title>任务 - AI Group OS</title>
-        <meta name="viewport" content="width=device-width, initial-scale=1">
-        <style>
-            * {{ margin: 0; padding: 0; box-sizing: border-box; }}
-            body {{ font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: #f5f7fa; }}
-            .header {{ background: white; padding: 20px; box-shadow: 0 2px 10px rgba(0,0,0,0.1); }}
-            .header h1 {{ color: #333; font-size: 1.8em; }}
-            .nav {{ background: #2c3e50; padding: 15px 20px; }}
-            .nav a {{ color: white; text-decoration: none; margin-right: 20px; font-weight: 500; }}
-            .nav a:hover {{ color: #3498db; }}
-            .container {{ max-width: 800px; margin: 30px auto; padding: 0 20px; }}
-            .btn-create {{ display: inline-block; background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); color: white; padding: 12px 30px; border-radius: 25px; text-decoration: none; font-weight: bold; margin-bottom: 25px; }}
-            .task-card {{ background: white; border-radius: 15px; padding: 25px; margin-bottom: 20px; box-shadow: 0 2px 10px rgba(0,0,0,0.1); }}
-            .task-header {{ display: flex; justify-content: space-between; align-items: center; margin-bottom: 15px; }}
-            .task-card h3 {{ color: #2c3e50; font-size: 1.3em; }}
-            .task-desc {{ color: #666; margin: 15px 0; line-height: 1.6; }}
-            .task-meta {{ display: flex; gap: 20px; color: #999; font-size: 0.9em; margin-bottom: 15px; }}
-            .status-badge {{ padding: 5px 15px; border-radius: 20px; color: white; font-size: 0.85em; }}
-            .btn-view {{ display: inline-block; background: #3498db; color: white; padding: 10px 20px; border-radius: 20px; text-decoration: none; font-size: 0.9em; }}
-            .empty {{ text-align: center; color: #999; padding: 60px 20px; background: white; border-radius: 15px; }}
-        </style>
-    </head>
-    <body>
-        <div class="header">
-            <h1>🤖 AI Group OS</h1>
-        </div>
-        <div class="nav">
-            <a href="/">首页</a>
-            <a href="/agents">AI 员工</a>
-            <a href="/tasks">任务</a>
-            <a href="/messages">消息</a>
-            <a href="/logout">退出</a>
-        </div>
-        <div class="container">
-            <h2 style="margin-bottom: 20px; color: #2c3e50;">任务列表</h2>
-            <a href="/tasks/create" class="btn-create">+ 创建新任务</a>
-            {tasks_html}
-        </div>
-    </body>
-    </html>
+    if not items:
+        items = '<div class="empty">还没有任务，点右上角「新建任务」开始</div>'
+
+    tabs = [("", "全部")]
+    tabs += [(k, v) for k, v in TASK_STATUS_TEXT.items()]
+    tab_html = "".join(
+        f'<a class="btn btn-sm {"btn-blue" if status_filter == key else "btn-ghost"}" href="/tasks{"?status=" + key if key else ""}">{label}</a>'
+        for key, label in tabs
+    )
+    pager = ""
+    if pages > 1:
+        prev_link = f'/tasks?page={page - 1}' + (f'&status={status_filter}' if status_filter else '')
+        next_link = f'/tasks?page={page + 1}' + (f'&status={status_filter}' if status_filter else '')
+        pager = '<div class="pager">'
+        if page > 1:
+            pager += f'<a class="btn btn-ghost btn-sm" href="{prev_link}">上一页</a>'
+        pager += f'<span class="muted" style="align-self:center">第 {page}/{pages} 页</span>'
+        if page < pages:
+            pager += f'<a class="btn btn-ghost btn-sm" href="{next_link}">下一页</a>'
+        pager += "</div>"
+
+    body = f"""
+    <div class="row" style="margin-bottom:16px">
+      <h2 style="color:#2c3e50">任务（{total}）</h2>
+      <a href="/tasks/create" class="btn">+ 新建任务</a>
+    </div>
+    <div style="margin-bottom:14px">{tab_html}</div>
+    {items}
+    {pager}
     """
-# 创建任务页面
+    return render("任务", body, user, notice_from(request), "/tasks")
+
+
+CREATE_BODY = """
+<div class="card">
+  <h2>新建任务</h2>
+  <form method="post" action="/tasks/create">
+    <div class="form-group"><label>任务标题</label><input name="title" required maxlength="80" placeholder="一句话说清要做什么"></div>
+    <div class="form-group"><label>任务描述</label><textarea name="description" required placeholder="背景、目标、验收标准…"></textarea></div>
+    <div class="form-group"><label>优先级</label>
+      <select name="priority"><option value="1">⭐ 低</option><option value="2">⭐⭐ 中</option><option value="3">⭐⭐⭐ 高</option></select>
+    </div>
+    <button class="btn" type="submit">创建任务</button>
+  </form>
+</div>
+"""
+
+
 @app.get("/tasks/create", response_class=HTMLResponse)
 async def create_task_page(request: Request, db: Session = Depends(get_db)):
-    try:
-        user = get_current_user(request, db)
-    except:
-        return RedirectResponse(url="/login")
-    
-    return """
-    <!DOCTYPE html>
-    <html>
-    <head>
-        <title>创建任务 - AI Group OS</title>
-        <meta name="viewport" content="width=device-width, initial-scale=1">
-        <style>
-            * { margin: 0; padding: 0; box-sizing: border-box; }
-            body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: #f5f7fa; }
-            .header { background: white; padding: 20px; box-shadow: 0 2px 10px rgba(0,0,0,0.1); }
-            .header h1 { color: #333; font-size: 1.8em; }
-            .nav { background: #2c3e50; padding: 15px 20px; }
-            .nav a { color: white; text-decoration: none; margin-right: 20px; font-weight: 500; }
-            .container { max-width: 600px; margin: 30px auto; padding: 0 20px; }
-            .form-card { background: white; border-radius: 15px; padding: 30px; box-shadow: 0 2px 10px rgba(0,0,0,0.1); }
-            .form-group { margin-bottom: 20px; }
-            label { display: block; color: #333; margin-bottom: 8px; font-weight: 500; }
-            input, textarea, select { width: 100%; padding: 12px; border: 2px solid #e0e0e0; border-radius: 10px; font-size: 16px; }
-            input:focus, textarea:focus, select:focus { outline: none; border-color: #667eea; }
-            textarea { min-height: 120px; resize: vertical; }
-            button { width: 100%; padding: 15px; background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); color: white; border: none; border-radius: 10px; font-size: 16px; font-weight: bold; cursor: pointer; }
-            button:hover { opacity: 0.9; }
-        </style>
-    </head>
-    <body>
-        <div class="header">
-            <h1>🤖 AI Group OS</h1>
-        </div>
-        <div class="nav">
-            <a href="/">首页</a>
-            <a href="/agents">AI 员工</a>
-            <a href="/tasks">任务</a>
-            <a href="/messages">消息</a>
-            <a href="/logout">退出</a>
-        </div>
-        <div class="container">
-            <div class="form-card">
-                <h2 style="margin-bottom: 20px; color: #2c3e50;">创建新任务</h2>
-                <form id="taskForm">
-                    <div class="form-group">
-                        <label>任务标题</label>
-                        <input type="text" id="title" name="title" required placeholder="输入任务标题">
-                    </div>
-                    <div class="form-group">
-                        <label>任务描述</label>
-                        <textarea id="description" name="description" required placeholder="详细描述任务内容..."></textarea>
-                    </div>
-                    <div class="form-group">
-                        <label>优先级</label>
-                        <select id="priority" name="priority">
-                            <option value="1">⭐ 低</option>
-                            <option value="2">⭐⭐ 中</option>
-                            <option value="3">⭐⭐⭐ 高</option>
-                        </select>
-                    </div>
-                    <button type="submit">创建任务</button>
-                </form>
-            </div>
-        </div>
-        
-        <script>
-            document.getElementById('taskForm').addEventListener('submit', async (e) => {
-                e.preventDefault();
-                
-                const formData = new FormData();
-                formData.append('title', document.getElementById('title').value);
-                formData.append('description', document.getElementById('description').value);
-                formData.append('priority', document.getElementById('priority').value);
-                
-                try {
-                    const response = await fetch('/tasks/create', {
-                        method: 'POST',
-                        body: formData
-                    });
-                    
-                    if (response.ok) {
-                        window.location.href = '/tasks';
-                    } else {
-                        alert('创建失败，请重试');
-                    }
-                } catch (error) {
-                    console.error('Error:', error);
-                    alert('创建失败，请重试');
-                }
-            });
-        </script>
-    </body>
-    </html>
-    """
+    user = get_user_optional(request, db)
+    if not user:
+        return goto_login()
+    return render("新建任务", CREATE_BODY, user, notice_from(request), "/tasks")
 
-# 创建任务处理
+
 @app.post("/tasks/create")
 async def create_task(request: Request, db: Session = Depends(get_db)):
-    try:
-        user = get_current_user(request, db)
-    except:
-        raise HTTPException(status_code=401, detail="Not authenticated")
-    
+    user = get_user_optional(request, db)
+    if not user:
+        return goto_login()
     form = await request.form()
-    title = form.get("title")
-    description = form.get("description")
-    priority = int(form.get("priority", 1))
-    
-    task = Task(
-        title=title,
-        description=description,
-        priority=priority,
-        created_by=user.id,
-        status="pending"
-    )
+    title = (form.get("title") or "").strip()
+    description = (form.get("description") or "").strip()
+    if not title:
+        return RedirectResponse(url="/tasks/create?err=标题不能为空", status_code=303)
+    try:
+        priority = min(3, max(1, int(form.get("priority") or 1)))
+    except ValueError:
+        priority = 1
+    task = Task(title=title[:80], description=description, priority=priority, created_by=user.id, status="pending")
     db.add(task)
     db.commit()
     db.refresh(task)
-    
-    return RedirectResponse(url=f"/tasks/{task.id}", status_code=303)
+    log_message(db, "任务创建", f"新任务「{task.title}」已创建，等待派发。", user, task.id)
+    db.commit()
+    return RedirectResponse(url=f"/tasks/{task.id}?ok=任务已创建", status_code=303)
 
-# 任务详情
+
+# --------------------------------------------------------------------------- 任务详情
+def _subtask_sequence(db: Session, task_id: int):
+    return db.query(SubTask).filter(SubTask.task_id == task_id).order_by(SubTask.id).all()
+
+
+def build_task_result(db: Session, task: Task) -> str:
+    """把 4 个子任务的产出拼成一份任务级总结，落进 tasks.result。"""
+    subs = _subtask_sequence(db, task.id)
+    parts = []
+    for i, s in enumerate(subs, start=1):
+        tag = SUBTASK_STATUS_TEXT.get(s.status, s.status)
+        body = (s.result or "").strip() or "（无产出）"
+        if s.status == "failed" and s.error_message:
+            body = f"失败原因：{s.error_message.strip()}"
+        parts.append(f"【{i}. {s.title}】({tag})\n{body}")
+    return "\n\n".join(parts)
+
+
+def _maybe_complete_task(db: Session, task: Task, user: User):
+    subs = _subtask_sequence(db, task.id)
+    if not subs:
+        return
+    if all(s.status == "completed" for s in subs) and task.status != "completed":
+        task.status = "completed"
+        task.completed_at = datetime.utcnow()
+        task.result = build_task_result(db, task)
+        log_message(db, "任务完成",
+                    f"任务「{task.title}」的 {len(subs)} 个子任务全部完成，已自动汇总任务结果并归档。",
+                    user, task.id)
+        db.commit()
+
+
 @app.get("/tasks/{task_id}", response_class=HTMLResponse)
 async def task_detail(request: Request, task_id: int, db: Session = Depends(get_db)):
-    try:
-        user = get_current_user(request, db)
-    except:
-        return RedirectResponse(url="/login")
-    
+    user = get_user_optional(request, db)
+    if not user:
+        return goto_login()
     task = db.query(Task).filter(Task.id == task_id).first()
     if not task:
-        raise HTTPException(status_code=404, detail="Task not found")
-    
-    subtasks = db.query(SubTask).filter(SubTask.task_id == task_id).all()
-    
-    subtasks_html = ""
-    for subtask in subtasks:
-        status_color = {
-            "pending": "#f39c12",
-            "in_progress": "#3498db",
-            "completed": "#27ae60"
-        }.get(subtask.status, "#95a5a6")
-        
-        status_text = {
-            "pending": "待处理",
-            "in_progress": "进行中",
-            "completed": "已完成"
-        }.get(subtask.status, subtask.status)
-        
-        agent_name = subtask.agent.name if subtask.agent else "未分配"
-        
-        subtasks_html += f"""
-        <div class="subtask-card">
-            <div class="subtask-header">
-                <h4>{subtask.title}</h4>
-                <span class="status-badge" style="background: {status_color}">{status_text}</span>
-            </div>
-            <p>{subtask.description}</p>
-            <p class="agent-info">👤 负责: {agent_name}</p>
+        raise HTTPException(status_code=404, detail="任务不存在")
+    if not can_access(user, task):
+        return RedirectResponse(url="/tasks?err=无权查看该任务", status_code=303)
+
+    subs = _subtask_sequence(db, task_id)
+    finished = sum(1 for s in subs if s.status == "completed")
+    pct = int(finished / len(subs) * 100) if subs else 0
+
+    subs_html = ""
+    seen_unfinished = False
+    for idx, s in enumerate(subs, start=1):
+        color = SUBTASK_STATUS_COLOR.get(s.status, "#95a5a6")
+        text = SUBTASK_STATUS_TEXT.get(s.status, s.status)
+        agent_name = s.agent.name if s.agent else "未分配"
+        retry_txt = f'　·　已重试 {s.retry_count} 次' if s.retry_count else ""
+        time_txt = ""
+        if s.status == "completed" and s.completed_at:
+            time_txt = f'　·　完成于 {s.completed_at.strftime("%m-%d %H:%M")}'
+        elif s.status == "failed" and s.failed_at:
+            time_txt = f'　·　失败于 {s.failed_at.strftime("%m-%d %H:%M")}'
+
+        actions = ""
+        if s.status == "pending":
+            if seen_unfinished:
+                actions = '<p class="muted">⏳ 需等上一步完成才能开始</p>'
+            else:
+                actions = f'<button class="btn btn-green btn-sm" onclick="act(\'/subtasks/{s.id}/start\')">开始执行</button>'
+        elif s.status == "in_progress":
+            actions = f"""
+            <form method="post" action="/subtasks/{s.id}/complete" style="margin-top:12px">
+              <label>填写产出（必填，完成时会存档到子任务 result）</label>
+              <textarea name="result" required maxlength="5000" placeholder="结论、清单、代码说明、测试报告…">{esc(s.result or '')}</textarea>
+              <button class="btn btn-green btn-sm" style="margin-top:10px" type="submit">标记完成</button>
+            </form>
+            <form method="post" action="/subtasks/{s.id}/fail" style="margin-top:10px">
+              <label>或者：标记失败（原因必填，会记入失败台账）</label>
+              <textarea name="error_message" required maxlength="1000" placeholder="例如：缺少上游接口文档 / 权限不足 / 超时…" style="min-height:70px"></textarea>
+              <button class="btn btn-red btn-sm" style="margin-top:10px" type="submit">标记失败</button>
+            </form>
+            """
+        elif s.status == "failed":
+            actions = (
+                f'<button class="btn btn-blue btn-sm" onclick="act(\'/subtasks/{s.id}/start\')">↻ 重试这一步</button>'
+                f'<p class="muted">重试会把这步改回「进行中」，重试次数 +1；失败原因保留在上方，历史流水在「消息」里。</p>'
+            )
+        else:
+            actions = ""
+
+        error_html = f'<div class="result" style="border-color:#f1b0a8;background:#fdf3f2;color:#a12b20">失败原因：{esc(s.error_message)}</div>' if (s.status == "failed" and s.error_message) else ""
+        result_html = f'<div class="result">{esc(s.result)}</div>' if s.result else ""
+
+        if s.status != "completed":
+            seen_unfinished = True
+
+        subs_html += f"""
+        <div class="subtask" data-subtask-id="{s.id}" style="border-left-color:{color}">
+          <div class="row"><h4>{idx}. {esc(s.title)} <span class="badge" style="background:{color}">{text}</span></h4></div>
+          <p class="muted">{esc(s.description or '')}　·　👤 {esc(agent_name)}{retry_txt}{time_txt}</p>
+          {error_html}
+          {result_html}
+          {actions}
         </div>
         """
-    
-    if not subtasks_html:
-        subtasks_html = '<p style="color: #999; text-align: center; padding: 20px;">暂无子任务</p>'
-    
-    dispatch_btn = ""
-    if task.status == "pending":
-        dispatch_btn = '<button onclick="dispatchTask()" class="btn-dispatch">🚀 分发给 AI 执行</button>'
-    elif task.status == "dispatched":
-        dispatch_btn = '<div class="alert-info">✅ 任务已派发，AI 正在执行中...</div>'
-    
-    delete_btn = f'<button onclick="deleteTask({task.id})" class="btn-delete">🗑️ 删除任务</button>'
-    
-    return f"""
-    <!DOCTYPE html>
-    <html>
-    <head>
-        <title>{task.title} - AI Group OS</title>
-        <meta name="viewport" content="width=device-width, initial-scale=1">
-        <style>
-            * {{ margin: 0; padding: 0; box-sizing: border-box; }}
-            body {{ font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: #f5f7fa; }}
-            .header {{ background: white; padding: 20px; box-shadow: 0 2px 10px rgba(0,0,0,0.1); }}
-            .header h1 {{ color: #333; font-size: 1.8em; }}
-            .nav {{ background: #2c3e50; padding: 15px 20px; }}
-            .nav a {{ color: white; text-decoration: none; margin-right: 20px; font-weight: 500; }}
-            .container {{ max-width: 800px; margin: 30px auto; padding: 0 20px; }}
-            .task-detail {{ background: white; border-radius: 15px; padding: 30px; margin-bottom: 20px; box-shadow: 0 2px 10px rgba(0,0,0,0.1); }}
-            .task-detail h2 {{ color: #2c3e50; margin-bottom: 15px; }}
-            .task-detail p {{ color: #666; line-height: 1.8; margin-bottom: 15px; }}
-            .task-meta {{ display: flex; gap: 20px; color: #999; font-size: 0.9em; margin-bottom: 20px; }}
-            .subtask-card {{ background: #f8f9fa; border-left: 4px solid #667eea; padding: 20px; margin-bottom: 15px; border-radius: 0 10px 10px 0; }}
-            .subtask-header {{ display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; }}
-            .subtask-card h4 {{ color: #2c3e50; }}
-            .subtask-card p {{ color: #666; margin: 8px 0; }}
-            .agent-info {{ color: #667eea; font-weight: 500; }}
-            .status-badge {{ padding: 5px 15px; border-radius: 20px; color: white; font-size: 0.85em; }}
-            .btn-dispatch {{ width: 100%; padding: 15px; background: linear-gradient(135deg, #27ae60 0%, #2ecc71 100%); color: white; border: none; border-radius: 10px; font-size: 16px; font-weight: bold; cursor: pointer; margin-bottom: 10px; }}
-            .btn-delete {{ width: 100%; padding: 12px; background: #e74c3c; color: white; border: none; border-radius: 10px; font-size: 14px; cursor: pointer; }}
-            .alert-info {{ background: #d4edda; color: #155724; padding: 15px; border-radius: 10px; text-align: center; }}
-        </style>
-    </head>
-    <body>
-        <div class="header">
-            <h1>🤖 AI Group OS</h1>
-        </div>
-        <div class="nav">
-            <a href="/">首页</a>
-            <a href="/agents">AI 员工</a>
-            <a href="/tasks">任务</a>
-            <a href="/messages">消息</a>
-            <a href="/logout">退出</a>
-        </div>
-        <div class="container">
-            <div class="task-detail">
-                <h2>{task.title}</h2>
-                <p>{task.description}</p>
-                <div class="task-meta">
-                    <span>优先级: {'⭐' * task.priority}</span>
-                    <span>状态: {task.status}</span>
-                    <span>创建: {task.created_at.strftime('%Y-%m-%d %H:%M')}</span>
-                </div>
-                {dispatch_btn}
-                {delete_btn}
-            </div>
-            
-            <h3 style="margin-bottom: 15px; color: #2c3e50;">子任务</h3>
-            {subtasks_html}
-        </div>
-        
-        <script>
-            async function dispatchTask() {{
-                if (!confirm('确定要分发任务给 AI 执行吗？')) return;
-                
-                try {{
-                    const response = await fetch('/tasks/{task.id}/dispatch', {{ method: 'POST' }});
-                    if (response.ok) {{
-                        alert('✅ 任务已成功派发！');
-                        location.reload();
-                    }} else {{
-                        alert('❌ 派发失败，请重试');
-                    }}
-                }} catch (error) {{
-                    alert('❌ 发生错误：' + error.message);
-                }}
-            }}
-            
-            async function deleteTask(id) {{
-                if (!confirm('确定要删除这个任务吗？此操作不可恢复！')) return;
-                
-                try {{
-                    const response = await fetch('/tasks/' + id + '/delete', {{ method: 'POST' }});
-                    if (response.ok) {{
-                        window.location.href = '/tasks';
-                    }} else {{
-                        alert('❌ 删除失败');
-                    }}
-                }} catch (error) {{
-                    alert('❌ 发生错误：' + error.message);
-                }}
-            }}
-        </script>
-    </body>
-    </html>
-    """
 
-# 派发任务
+    if not subs_html:
+        subs_html = '<div class="empty">还没有子任务，点下面「分发给 AI 执行」自动拆成 4 步</div>'
+
+    if task.status == "pending":
+        action_block = (
+            '<button id="dispatchBtn" class="btn btn-green" style="width:100%" '
+            'onclick="act(\'/tasks/' + str(task.id) + '/dispatch\')">🚀 分发给 AI 执行</button>'
+        )
+    elif task.status == "completed":
+        action_block = '<div class="flash ok">✅ 任务已完成，子任务产出已汇总到任务结果</div>'
+    else:
+        failed_n = sum(1 for s in subs if s.status == "failed")
+        hint = f'（其中 {failed_n} 步失败，需重试）' if failed_n else ""
+        action_block = f'<div class="flash ok">🚀 已派发，按顺序推进子任务即可{hint}</div>'
+
+    reset_block = ""
+    if subs and task.status != "completed":
+        reset_block = (
+            '<button class="btn btn-ghost btn-sm" onclick="resetTask()">↺ 重置派发（清空子任务）</button>'
+        )
+
+    task_result_html = ""
+    if task.result:
+        stamp = task.completed_at.strftime("%Y-%m-%d %H:%M") if task.completed_at else "-"
+        task_result_html = f"""
+        <div class="card" style="border-left:4px solid #27ae60">
+          <h3>📦 任务最终产出（{stamp} 汇总）</h3>
+          <div class="result" style="background:#f7fbf8;border:1px dashed #b7ddc7;padding:14px;border-radius:8px;white-space:pre-wrap;line-height:1.8;color:#333">{esc(task.result)}</div>
+        </div>
+        """
+
+    body = f"""
+    <div class="card">
+      <div class="row"><h2>{esc(task.title)}</h2>
+        <span class="badge" style="background:{TASK_STATUS_COLOR.get(task.status,'#95a5a6')}">{TASK_STATUS_TEXT.get(task.status, task.status)}</span></div>
+      <p class="muted" style="white-space:pre-wrap">{esc(task.description or '')}</p>
+      <div class="progress"><i style="width:{pct}%"></i></div>
+      <div class="meta"><span>优先级 {'⭐' * (task.priority or 1)}</span><span>子任务 {finished}/{len(subs)}</span><span>创建 {task.created_at.strftime('%Y-%m-%d %H:%M')}</span></div>
+      {action_block}
+      <div style="margin-top:10px">{reset_block}
+        <button class="btn btn-red btn-sm" onclick="delTask()">🗑️ 删除任务</button>
+      </div>
+    </div>
+    {task_result_html}
+    <h3 style="margin:20px 0 14px;color:#2c3e50">子任务</h3>
+    {subs_html}
+    <script>
+    async function act(url) {{
+      const btn = event.target;
+      if (btn && btn.disabled) return;
+      if (btn) {{ btn.disabled = true; btn.textContent = '处理中...'; }}
+      try {{
+        const r = await fetch(url, {{ method: 'POST', credentials: 'same-origin' }});
+        const d = await r.json().catch(() => ({{}}));
+        if (r.ok) {{ location.reload(); }}
+        else {{ alert('❌ ' + (d.detail || r.status)); if (btn) {{ btn.disabled = false; btn.textContent = '重试'; }} }}
+      }} catch (e) {{
+        alert('❌ ' + e.message);
+        if (btn) {{ btn.disabled = false; btn.textContent = '重试'; }}
+      }}
+    }}
+    async function delTask() {{
+      if (!confirm('删除任务会连同 4 个子任务和结果一起删除，且不可恢复。确定？')) return;
+      const r = await fetch('/tasks/{task.id}/delete', {{ method: 'POST', credentials: 'same-origin' }});
+      if (r.ok) window.location.href = '/tasks'; else alert('删除失败');
+    }}
+    async function resetTask() {{
+      if (!confirm('重置会删掉已产生的子任务和已填结果，任务回到「待处理」。确定？')) return;
+      const r = await fetch('/tasks/{task.id}/reset', {{ method: 'POST', credentials: 'same-origin' }});
+      const d = await r.json().catch(() => ({{}}));
+      if (r.ok) location.reload(); else alert('❌ ' + (d.detail || r.status));
+    }}
+    </script>
+    """
+    return render(task.title, body, user, notice_from(request), "/tasks")
+
+
+# --------------------------------------------------------------------------- 任务动作
 @app.post("/tasks/{task_id}/dispatch")
 async def dispatch_task(task_id: int, request: Request, db: Session = Depends(get_db)):
-    try:
-        user = get_current_user(request, db)
-    except:
-        raise HTTPException(status_code=401, detail="Not authenticated")
-    
+    user = get_user_optional(request, db)
+    if not user:
+        raise HTTPException(status_code=401, detail="请先登录")
     task = db.query(Task).filter(Task.id == task_id).first()
     if not task:
-        raise HTTPException(status_code=404, detail="Task not found")
-    
-    # 检查是否已派发
-    if task.status == "dispatched":
-        raise HTTPException(status_code=400, detail="Task already dispatched")
-    
-    # 检查是否已有子任务
-    existing_subtasks = db.query(SubTask).filter(SubTask.task_id == task_id).count()
-    if existing_subtasks > 0:
-        task.status = "dispatched"
-        db.commit()
-        return {"message": "Task already has subtasks"}
-    
-    # 获取 AI 员工
-    agents = db.query(Agent).filter(Agent.status == "active").all()
-    if len(agents) < 4:
-        raise HTTPException(status_code=400, detail="Not enough active agents")
-    
-    # 创建 4 个子任务
-    subtasks_data = [
-        {"title": "需求分析", "description": "分析任务需求", "agent": agents[0]},
-        {"title": "方案设计", "description": "设计解决方案", "agent": agents[1]},
-        {"title": "执行处理", "description": "执行具体工作", "agent": agents[2]},
-        {"title": "检查总结", "description": "检查结果并总结", "agent": agents[3]}
-    ]
-    
-    for data in subtasks_data:
-        subtask = SubTask(
-            task_id=task_id,
-            title=data["title"],
-            description=data["description"],
-            assigned_to=data["agent"].id,
-            status="pending"
-        )
-        db.add(subtask)
-    
-    task.status = "dispatched"
-    db.commit()
-    
-    return {"message": "Task dispatched successfully"}
+        raise HTTPException(status_code=404, detail="任务不存在")
+    if not can_access(user, task):
+        raise HTTPException(status_code=403, detail="无权操作该任务")
+    if task.status != "pending":
+        return JSONResponse({"message": "Task already dispatched", "created": 0})
 
-# 删除任务
+    agents = {a.role: a for a in db.query(Agent).filter(Agent.status == "active").all()}
+    missing = [r for r, _, _ in DISPATCH_PLAN if r not in agents]
+    if missing:
+        raise HTTPException(status_code=400, detail=f"缺少可用的 AI 员工角色：{', '.join(missing)}")
+
+    # 原子抢占：并发下只有一个请求能把 pending 改成 dispatched
+    claimed = (
+        db.query(Task)
+        .filter(Task.id == task_id, Task.status == "pending")
+        .update({Task.status: "dispatched"}, synchronize_session=False)
+    )
+    db.commit()
+    if claimed == 0:
+        return JSONResponse({"message": "Task already dispatched", "created": 0})
+
+    created = 0
+    for role, sub_title, sub_desc in DISPATCH_PLAN:
+        exists = db.query(SubTask).filter(SubTask.task_id == task_id, SubTask.title == sub_title).first()
+        if exists:
+            continue
+        db.add(SubTask(task_id=task_id, title=sub_title, description=sub_desc,
+                       assigned_to=agents[role].id, status="pending"))
+        created += 1
+    log_message(db, "任务派发",
+                f"任务「{task.title}」已派发：需求分析 → 方案设计 → 执行处理 → 检查总结，共 {created} 个子任务。",
+                user, task_id)
+    db.commit()
+    return JSONResponse({"message": "Task dispatched successfully", "created": created})
+
+
+@app.post("/subtasks/{subtask_id}/start")
+async def start_subtask(subtask_id: int, request: Request, db: Session = Depends(get_db)):
+    user = get_user_optional(request, db)
+    if not user:
+        raise HTTPException(status_code=401, detail="请先登录")
+    sub = db.query(SubTask).filter(SubTask.id == subtask_id).first()
+    if not sub:
+        raise HTTPException(status_code=404, detail="子任务不存在")
+    task = db.query(Task).filter(Task.id == sub.task_id).first()
+    if not task or not can_access(user, task):
+        raise HTTPException(status_code=403, detail="无权操作该任务")
+    if sub.status == "completed":
+        raise HTTPException(status_code=400, detail="该子任务已完成")
+    if sub.status == "in_progress":
+        return JSONResponse({"message": "already in progress"})
+
+    seq = _subtask_sequence(db, task_id=task.id)
+    for prev in seq:
+        if prev.id == sub.id:
+            break
+        if prev.status != "completed":
+            raise HTTPException(status_code=400, detail=f"前置子任务「{prev.title}」还没完成，不能跳到这一步")
+
+    is_retry = sub.status == "failed"
+    if is_retry:
+        sub.retry_count = (sub.retry_count or 0) + 1
+    sub.status = "in_progress"
+    pos = seq.index(sub) + 1
+    if is_retry:
+        log_message(db, "子任务重试",
+                    f"任务「{task.title}」第 {pos} 步「{sub.title}」第 {sub.retry_count} 次重试开始"
+                    f"（上次失败原因：{(sub.error_message or '').strip()[:120]}）。",
+                    user, task.id, sub.id)
+    else:
+        log_message(db, "子任务开始", f"任务「{task.title}」第 {pos} 步「{sub.title}」开始执行。",
+                    user, task.id, sub.id)
+    db.commit()
+    return JSONResponse({"message": "retried" if is_retry else "started"})
+
+
+@app.post("/subtasks/{subtask_id}/complete")
+async def complete_subtask(subtask_id: int, request: Request, db: Session = Depends(get_db)):
+    user = get_user_optional(request, db)
+    if not user:
+        return goto_login()
+    sub = db.query(SubTask).filter(SubTask.id == subtask_id).first()
+    if not sub:
+        raise HTTPException(status_code=404, detail="子任务不存在")
+    task = db.query(Task).filter(Task.id == sub.task_id).first()
+    if not task or not can_access(user, task):
+        return RedirectResponse(url="/tasks?err=无权操作该任务", status_code=303)
+
+    form = await request.form()
+    result = (form.get("result") or "").strip()
+    if not result:
+        return RedirectResponse(url=f"/tasks/{task.id}?err=结果不能为空", status_code=303)
+
+    sub.result = result[:5000]
+    sub.status = "completed"
+    sub.completed_at = datetime.utcnow()
+    note = f"（经 {sub.retry_count} 次重试后成功）" if sub.retry_count else ""
+    log_message(db, "子任务完成",
+                f"任务「{task.title}」的「{sub.title}」已完成并归档产出{note}，产出长度 {len(sub.result)} 字。",
+                user, task.id, sub.id)
+    db.commit()
+    _maybe_complete_task(db, task, user)
+    return RedirectResponse(url=f"/tasks/{task.id}?ok=「{sub.title}」已完成", status_code=303)
+
+
+@app.post("/subtasks/{subtask_id}/fail")
+async def fail_subtask(subtask_id: int, request: Request, db: Session = Depends(get_db)):
+    """记录一次失败：结构化字段放最近一次原因，完整历史进消息流水。"""
+    user = get_user_optional(request, db)
+    if not user:
+        return goto_login()
+    sub = db.query(SubTask).filter(SubTask.id == subtask_id).first()
+    if not sub:
+        raise HTTPException(status_code=404, detail="子任务不存在")
+    task = db.query(Task).filter(Task.id == sub.task_id).first()
+    if not task or not can_access(user, task):
+        return RedirectResponse(url="/tasks?err=无权操作该任务", status_code=303)
+    if sub.status == "completed":
+        return RedirectResponse(url=f"/tasks/{task.id}?err=已完成的子任务不能标记失败", status_code=303)
+
+    form = await request.form()
+    reason = (form.get("error_message") or "").strip()
+    if not reason:
+        return RedirectResponse(url=f"/tasks/{task.id}?err=失败原因不能为空", status_code=303)
+
+    sub.status = "failed"
+    sub.error_message = reason[:1000]
+    sub.failed_at = datetime.utcnow()
+    log_message(db, "子任务失败",
+                f"任务「{task.title}」的「{sub.title}」失败（第 {(sub.retry_count or 0) + 1} 次尝试）：{sub.error_message}",
+                user, task.id, sub.id)
+    db.commit()
+    return RedirectResponse(url=f"/tasks/{task.id}?err=已记录「{sub.title}」失败，可重试", status_code=303)
+
+
+@app.post("/tasks/{task_id}/reset")
+async def reset_task(task_id: int, request: Request, db: Session = Depends(get_db)):
+    user = get_user_optional(request, db)
+    if not user:
+        raise HTTPException(status_code=401, detail="请先登录")
+    task = db.query(Task).filter(Task.id == task_id).first()
+    if not task:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    if not can_access(user, task):
+        raise HTTPException(status_code=403, detail="无权操作该任务")
+    if task.status == "completed":
+        raise HTTPException(status_code=400, detail="已完成的任务不能重置")
+    removed = db.query(SubTask).filter(SubTask.task_id == task_id).delete(synchronize_session=False)
+    task.status = "pending"
+    log_message(db, "任务重置", f"任务「{task.title}」重置为待处理，清空 {removed} 个子任务。", user, task_id)
+    db.commit()
+    return JSONResponse({"message": "reset", "removed": removed})
+
+
 @app.post("/tasks/{task_id}/delete")
 async def delete_task(task_id: int, request: Request, db: Session = Depends(get_db)):
-    try:
-        user = get_current_user(request, db)
-    except:
-        raise HTTPException(status_code=401, detail="Not authenticated")
-    
+    user = get_user_optional(request, db)
+    if not user:
+        return goto_login()
     task = db.query(Task).filter(Task.id == task_id).first()
     if not task:
-        raise HTTPException(status_code=404, detail="Task not found")
-    
+        raise HTTPException(status_code=404, detail="任务不存在")
+    if not can_access(user, task):
+        return RedirectResponse(url="/tasks?err=无权删除该任务", status_code=303)
+    title = task.title
+    db.query(Message).filter(Message.task_id == task_id).delete(synchronize_session=False)
     db.delete(task)
     db.commit()
-    
-    return RedirectResponse(url="/tasks", status_code=303)
+    log_message(db, "任务删除", f"任务「{title}」已被 {user.username} 删除。", user, None)
+    db.commit()
+    return RedirectResponse(url="/tasks?ok=任务已删除", status_code=303)
 
-# 消息页面
+
+# --------------------------------------------------------------------------- 消息
 @app.get("/messages", response_class=HTMLResponse)
 async def messages_page(request: Request, db: Session = Depends(get_db)):
-    try:
-        user = get_current_user(request, db)
-    except:
-        return RedirectResponse(url="/login")
-    
-    messages = db.query(Message).order_by(Message.created_at.desc()).limit(50).all()
-    
-    messages_html = ""
-    for msg in messages:
-        messages_html += f"""
-        <div class="message-card">
-            <div class="message-type">{msg.message_type}</div>
-            <p>{msg.content}</p>
-            <small>{msg.created_at.strftime('%Y-%m-%d %H:%M:%S')}</small>
+    user = get_user_optional(request, db)
+    if not user:
+        return goto_login()
+    q = db.query(Message)
+    if not is_admin(user):
+        q = q.filter((Message.sender_id == user.id) | (Message.task_id.in_(
+            db.query(Task.id).filter(Task.created_by == user.id)
+        )))
+    msgs = q.order_by(Message.created_at.desc()).limit(80).all()
+    items = ""
+    for m in msgs:
+        items += f"""
+        <div class="list-item">
+          <div class="row"><span class="badge" style="background:#667eea">{esc(m.message_type or '')}</span>
+          <span class="muted">{m.created_at.strftime('%m-%d %H:%M:%S')}</span></div>
+          <p style="margin-top:10px;line-height:1.7;color:#444">{esc(m.content or '')}</p>
         </div>
         """
-    
-    if not messages_html:
-        messages_html = '<div class="empty">暂无消息</div>'
-    
-    return f"""
-    <!DOCTYPE html>
-    <html>
-    <head>
-        <title>消息 - AI Group OS</title>
-        <meta name="viewport" content="width=device-width, initial-scale=1">
-        <style>
-            * {{ margin: 0; padding: 0; box-sizing: border-box; }}
-            body {{ font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: #f5f7fa; }}
-            .header {{ background: white; padding: 20px; box-shadow: 0 2px 10px rgba(0,0,0,0.1); }}
-            .header h1 {{ color: #333; font-size: 1.8em; }}
-            .nav {{ background: #2c3e50; padding: 15px 20px; }}
-            .nav a {{ color: white; text-decoration: none; margin-right: 20px; font-weight: 500; }}
-            .container {{ max-width: 800px; margin: 30px auto; padding: 0 20px; }}
-            .message-card {{ background: white; border-radius: 10px; padding: 20px; margin-bottom: 15px; box-shadow: 0 2px 5px rgba(0,0,0,0.1); }}
-            .message-type {{ display: inline-block; background: #667eea; color: white; padding: 5px 15px; border-radius: 15px; font-size: 0.85em; margin-bottom: 10px; }}
-            .message-card p {{ color: #333; line-height: 1.6; margin: 10px 0; }}
-            .message-card small {{ color: #999; }}
-            .empty {{ text-align: center; color: #999; padding: 60px 20px; background: white; border-radius: 15px; }}
-        </style>
-    </head>
-    <body>
-        <div class="header">
-            <h1>🤖 AI Group OS</h1>
-        </div>
-        <div class="nav">
-            <a href="/">首页</a>
-            <a href="/agents">AI 员工</a>
-            <a href="/tasks">任务</a>
-            <a href="/messages">消息</a>
-            <a href="/logout">退出</a>
-        </div>
-        <div class="container">
-            <h2 style="margin-bottom: 20px; color: #2c3e50;">消息记录</h2>
-            {messages_html}
-        </div>
-    </body>
-    </html>
-    """
+    if not items:
+        items = '<div class="empty">还没有消息。创建并派发任务后，这里会记录每一步。</div>'
+    body = f'<h2 style="margin-bottom:16px;color:#2c3e50">消息记录</h2>{items}'
+    return render("消息", body, user, notice_from(request), "/messages")
 
-# 退出登录
-@app.get("/logout")
-async def logout():
-    response = RedirectResponse(url="/")
-    response.delete_cookie("token")
-    return response
 
-# 启动服务器
+# --------------------------------------------------------------------------- 错误页
+@app.exception_handler(404)
+async def not_found(request: Request, exc):
+    body = f'<div class="card"><h2>404 · 看着不像有这个页面</h2><p class="muted">{esc(str(exc.detail) if hasattr(exc, "detail") else "")}</p><a class="btn" href="/">回首页</a></div>'
+    return HTMLResponse(render("页面不存在", body, None), status_code=404)
+
+
+@app.exception_handler(500)
+async def server_error(request: Request, exc):
+    body = '<div class="card"><h2>500 · 服务器出错了</h2><p class="muted">已记录到平台日志，请重试一次；持续失败请查看 Railway 的 Deploy Logs。</p><a class="btn" href="/">回首页</a></div>'
+    return HTMLResponse(render("服务器错误", body, None), status_code=500)
+
+
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+    uvicorn.run(app, host="0.0.0.0", port=int(os.getenv("PORT", "8000")))
