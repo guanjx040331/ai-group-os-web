@@ -31,7 +31,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ai as ai_engine
 
 # --------------------------------------------------------------------------- 配置
-APP_VERSION = "v3.4"
+APP_VERSION = "v3.4.2"
 
 # ---- 派发并发上限：防"点十下发四十次调用"把预算烧穿 ----
 # 同时最多跑几个任务；多出来的排队等前面跑完（不是拒绝，也不是静默丢弃）
@@ -588,7 +588,11 @@ def init_db():
             admin = User(username="admin", hashed_password=get_password_hash(DEFAULT_ADMIN_PASSWORD), role="admin")
             db.add(admin)
             db.commit()
-            print(f"✅ 已创建默认管理员：admin / {DEFAULT_ADMIN_PASSWORD}")
+            # 安全：口令绝不打印。Railway 的部署日志是公网可查的，一旦明文落进去等于公开。
+            if os.getenv("ADMIN_PASSWORD"):
+                print("✅ 已创建默认管理员：admin（初始口令取自环境变量 ADMIN_PASSWORD，此处不打印）")
+            else:
+                print("⚠️ 已创建默认管理员：admin，当前用的是内置默认口令 —— 请登录后立即到「修改密码」更换，或在平台上设置 ADMIN_PASSWORD 后重建")
 
         agents = [
             {"name": "产品经理", "role": "product_manager", "capability_profile": "需求分析、用户调研、PRD撰写"},
