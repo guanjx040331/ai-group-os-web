@@ -569,8 +569,67 @@ def main():
     admin.post(f"/tasks/{tid3}/delete")
     admin.post(f"/tasks/{tid2}/delete")
 
+    # ---------- v3.9 例程 ----------
+    print("[17] 例程（到点建单 / 回填 / 令牌 / 幂等 / 权限）")
+    pack_r = {"project": {"code": "acc-routine", "name": "例程验收项目", "brief": "例程测试", "rules": ""},
+              "make_primary": True, "replace_docs": True, "docs": [],
+              "routines": [
+                  {"code": "acc_pre", "name": "09:00 验收自检", "at_time": "09:00",
+                   "grace_minutes": 5, "checklist": "跑自检并回填。"},
+                  {"code": "acc_eval", "name": "09:05 验收评估", "at_time": "09:05",
+                   "grace_minutes": 5, "checklist": "评估并回填。"}]}
+    upload(pack_r)
+    r = admin.get("/routines")
+    check("例程页可访问", r.status_code == 200 and "例程" in r.text, r.status_code)
+    check("列出了导入的例程", "09:00 验收自检" in r.text)
+    check("例程页显示今日进度", "今天已完成" in r.text)
+    m = re.search(r"X-Project-Token: ([a-f0-9]{32})", r.text)
+    tok = m.group(1) if m else ""
+    check("管理员能看到回填令牌", len(tok) == 32, len(tok))
+    m = re.search(r"/routines/(\d+)/run", r.text)
+    rid = int(m.group(1)) if m else 0
+    check("能解析例程 id", rid > 0, rid)
+    r = admin.post(f"/routines/{rid}/run", follow_redirects=False)
+    check("立即建单返回 303", r.status_code == 303, r.status_code)
+    loc = unquote(r.headers.get("location", ""))
+    check("建单回执带任务号", "已建单" in loc, loc[:60])
+    r2 = admin.post(f"/routines/{rid}/run", follow_redirects=False)
+    loc2 = unquote(r2.headers.get("location", ""))
+    check("重复建单被挡（今天已建过）", "已经建过单" in loc2, loc2[:60])
+    check("任务列表出现该作业", "09:00 验收自检" in admin.get("/tasks").text)
+    payload = {"status": "ok", "summary": "闸门 7/7 通过，八档齐全", "asof": "2026-12-31 09:03"}
+    r = httpx.post(f"{base}/api/routines/acc_pre/report",
+                   headers={"X-Project-Token": tok}, json=payload, timeout=20)
+    check("令牌回填成功", r.status_code == 200 and r.json().get("ok") is True, r.text[:120])
+    check("回填后状态为 ok", r.json().get("status") == "ok", r.json().get("status"))
+    check("页面显示已回填通过", "已回填·通过" in admin.get("/routines").text)
+    r = httpx.post(f"{base}/api/routines/acc_pre/report",
+                   headers={"X-Project-Token": tok}, json=payload, timeout=20)
+    check("重复回填仍 200（幂等）", r.status_code == 200, r.status_code)
+    r = httpx.post(f"{base}/api/routines/acc_pre/report", json=payload, timeout=20)
+    check("不带令牌被拒 403", r.status_code == 403, r.status_code)
+    r = httpx.post(f"{base}/api/routines/acc_pre/report",
+                   headers={"X-Project-Token": "bad"}, json=payload, timeout=20)
+    check("令牌错误被拒 403", r.status_code == 403, r.status_code)
+    r = httpx.post(f"{base}/api/routines/no_such_job/report",
+                   headers={"X-Project-Token": tok}, json=payload, timeout=20)
+    check("例程不存在 404", r.status_code == 404, r.status_code)
+    r = admin.post(f"/routines/{rid}/toggle", follow_redirects=False)
+    check("暂停返回 303", r.status_code == 303, r.status_code)
+    check("页面显示已暂停", "已暂停" in admin.get("/routines").text)
+    admin.post(f"/routines/{rid}/toggle")
+    r = admin.post(f"/routines/{rid}/skip", follow_redirects=False)
+    check("今日跳过返回 303", r.status_code == 303, r.status_code)
+    check("页面显示今日跳过", "今日跳过" in admin.get("/routines").text)
+    check("例程操作写进操作日志", "切换例程" in admin.get("/admin/audit").text)
+    check("建单写进消息流水", "例程建单" in admin.get("/messages").text)
+    r = member.post(f"/routines/{rid}/toggle", follow_redirects=False)
+    check("普通成员不能改例程", r.status_code == 303, r.status_code)
+    r = httpx.get(f"{base}/routines", timeout=20, follow_redirects=False)
+    check("匿名访问例程页跳登录", r.status_code == 303, r.status_code)
+
     # ---------- 清理 ----------
-    print("[17] 清理与退出")
+    print("[18] 清理与退出")
     r = admin.post(f"/tasks/{task_id}/delete")
     check("删除任务成功", r.status_code == 303 and "ok=" in r.headers.get("location", ""), r.status_code)
     admin.post(f"/tasks/{rid}/delete")

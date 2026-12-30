@@ -22,6 +22,7 @@ import io
 import json
 import os
 import secrets
+from zoneinfo import ZoneInfo
 import sys
 from urllib.parse import quote as url_quote
 
@@ -34,7 +35,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ai as ai_engine
 
 # --------------------------------------------------------------------------- 配置
-APP_VERSION = "v3.8"
+APP_VERSION = "v3.9"
 
 # ---- 派发并发上限：防"点十下发四十次调用"把预算烧穿 ----
 # 同时最多跑几个任务；多出来的排队等前面跑完（不是拒绝，也不是静默丢弃）
@@ -70,6 +71,9 @@ def _env_int(name: str, default: int) -> int:
 TIMEOUT_TASK_MIN = _env_int("TASK_TIMEOUT_MINUTES", 120)    # 已派发但一步没开始
 TIMEOUT_SUB_MIN = _env_int("SUBTASK_TIMEOUT_MINUTES", 30)   # 执行中的步骤卡住
 TIMEOUT_SWEEP_SEC = max(30, _env_int("TIMEOUT_SWEEP_SECONDS", 300))
+# v3.9 例程：到点自动建单。北京时间为准；服务重启后最多补建 ROUTINE_MAX_LATE 分钟内的作业。
+ROUTINE_TICK_SEC = max(10, _env_int("ROUTINE_TICK_SECONDS", 30))
+ROUTINE_MAX_LATE_MIN = _env_int("ROUTINE_MAX_LATE_MINUTES", 240)
 
 
 LEGACY_DEFAULT_SECRET = "your-secret-key-here-change-in-production"
@@ -258,6 +262,9 @@ class Task(Base):
     timeout_notified_at = Column(DateTime, nullable=True)
     # v3.8：任务归属项目（旧库由启动迁移补齐；为空时按主项目处理）
     project_id = Column(Integer, ForeignKey("projects.id"), nullable=True)
+    # v3.9：由哪条例程自动建成（为空=人建的）
+    routine_id = Column(Integer, ForeignKey("routines.id"), nullable=True)
+    run_date = Column(String, default="")
     creator = relationship("User", back_populates="tasks")
     subtasks = relationship("SubTask", back_populates="task", cascade="all, delete-orphan")
 
@@ -309,6 +316,7 @@ class Project(Base):
     status = Column(String, default="active")   # active / archived
     is_primary = Column(Boolean, default=False)  # 主项目：未指定项目的任务默认用它
     source_path = Column(String, default="")     # 原始资料所在位置（仅供参考，平台不读它）
+    webhook_token = Column(String, default="")   # 外部脚本回填作业结果用的令牌
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow)
 
@@ -324,6 +332,26 @@ class ProjectDoc(Base):
     ext = Column(String, default="")
     size = Column(Integer, default=0)
     excerpt = Column(Text, default="")          # 正文或摘要
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class Routine(Base):
+    """v3.9：例程。把"每天几点该干什么"写进库，到点自动建单，脚本跑完回填结果。
+    平台接管的是调度与账目；真正跑脚本的仍是外面那套环境。"""
+    __tablename__ = "routines"
+    id = Column(Integer, primary_key=True, index=True)
+    project_id = Column(Integer, ForeignKey("projects.id"), index=True)
+    code = Column(String, unique=True, index=True)     # 如 pre_market_check
+    name = Column(String)                              # 如 09:00 盘前自检
+    at_time = Column(String, default="09:00")          # 北京时间 HH:MM
+    weekdays = Column(String, default="1,2,3,4,5")     # 1=周一 … 7=周日
+    checklist = Column(Text, default="")               # 这一步到底要做什么（写进任务描述）
+    grace_minutes = Column(Integer, default=15)        # 建单后多久没回填算超时
+    status = Column(String, default="active")          # active / paused
+    last_run_date = Column(String, default="")         # 最近一次建单日期 YYYY-MM-DD
+    last_status = Column(String, default="")           # ok / fail / timeout
+    last_report = Column(Text, default="")
+    last_report_at = Column(DateTime, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
 
 
@@ -659,7 +687,7 @@ __BODY__
 </body>
 </html>"""
 
-NAV_ITEMS = [("/", "首页"), ("/projects", "项目"), ("/agents", "AI 员工"), ("/tasks", "任务"),
+NAV_ITEMS = [("/", "首页"), ("/projects", "项目"), ("/routines", "例程"), ("/agents", "AI 员工"), ("/tasks", "任务"),
              ("/board", "看板"), ("/stats", "统计"), ("/messages", "消息")]
 
 
@@ -701,8 +729,9 @@ def render(title: str, body: str, user: Optional[User] = None, notice: str = "",
 REQUIRED_COLUMNS = {
     "users": [("token_version", "INTEGER DEFAULT 0"), ("last_read_at", "DATETIME")],
     "agents": [("provider", "TEXT")],
+    "projects": [("webhook_token", "TEXT")],
     "tasks": [("result", "TEXT"), ("completed_at", "DATETIME"), ("timeout_notified_at", "DATETIME"),
-              ("project_id", "INTEGER")],
+              ("project_id", "INTEGER"), ("routine_id", "INTEGER"), ("run_date", "TEXT")],
     "subtasks": [
         ("error_message", "TEXT"),
         ("started_at", "DATETIME"),
@@ -887,6 +916,163 @@ def sweep_timeouts(sub_minutes=None, task_minutes=None, limit: int = 50) -> int:
         db.close()
 
 
+# --------------------------------------------------------------------------- v3.9 例程（调度接管）
+BJ = ZoneInfo("Asia/Shanghai")
+
+
+def now_bj() -> datetime:
+    """北京时间（naive），用于例程到点判断。服务器在 UTC，不能直接用 utcnow。"""
+    return datetime.now(BJ).replace(tzinfo=None)
+
+
+def _sys_user_id(db: Session) -> Optional[int]:
+    u = db.query(User).filter(User.role == "admin").order_by(User.id).first()
+    return u.id if u else None
+
+
+def _ensure_project_token(db: Session, p: Project) -> str:
+    """项目回填令牌：外部脚本靠它证明"我是这个项目的作业"。没有就发一个。"""
+    if not (p.webhook_token or "").strip():
+        p.webhook_token = secrets.token_hex(16)
+        db.commit()
+    return p.webhook_token
+
+
+def _grace(r: Routine) -> int:
+    """宽限分钟。0 是合法值（=建单就开始算超时），不能用 or 15 吞掉。"""
+    return 15 if r.grace_minutes is None else max(0, int(r.grace_minutes))
+
+
+def _minutes_late(hhmm: str, now: datetime) -> float:
+    try:
+        h, m = int(hhmm[:2]), int(hhmm[3:5])
+    except (ValueError, IndexError):
+        return 10 ** 6
+    target = now.replace(hour=h, minute=m, second=0, microsecond=0)
+    return (now - target).total_seconds() / 60.0
+
+
+def _due_routines(db: Session, now: Optional[datetime] = None):
+    """此刻该建的例程：启用中、今天还没建过、星期命中、已过点。"""
+    now = now or now_bj()
+    today = now.strftime("%Y-%m-%d")
+    hhmm = now.strftime("%H:%M")
+    wd = str(now.isoweekday())
+    out = []
+    for r in db.query(Routine).filter(Routine.status == "active").all():
+        if (r.last_run_date or "") == today:
+            continue
+        days = [x.strip() for x in (r.weekdays or "").split(",") if x.strip()]
+        if days and wd not in days:
+            continue
+        if (r.at_time or "00:00") > hhmm:
+            continue
+        out.append(r)
+    return out
+
+
+def create_task_for_routine(db: Session, r: Routine, now: Optional[datetime] = None):
+    """把一条例程变成今天的任务。标题就是例程名，描述里写清要做什么、怎么回填。"""
+    now = now or now_bj()
+    today = now.strftime("%Y-%m-%d")
+    desc = (f"【例程 {r.code}｜{r.at_time}】\n\n"
+            f"{r.checklist or '按既定规程执行。'}\n\n"
+            f"跑完回填：POST /api/routines/{r.code}/report\n"
+            f"请求头 X-Project-Token: 项目回填令牌，正文 {{status, summary, asof}}\n"
+            f"超过 {_grace(r)} 分钟没有回填会自动提醒。")
+    t = Task(title=r.name[:80], description=desc, priority=2, created_by=_sys_user_id(db),
+             status="pending", project_id=r.project_id, routine_id=r.id, run_date=today)
+    db.add(t)
+    db.flush()
+    r.last_run_date = today
+    r.last_status = "pending"
+    db.commit()
+    log_message(db, "例程建单", f"{r.at_time}「{r.name}」今天该跑了，已建单等回填。", None, t.id)
+    db.commit()
+    return t
+
+
+def apply_routine_report(db: Session, r: Routine, status: str, summary: str, asof: str = ""):
+    """脚本回填：记状态、把今天那张单收掉。"""
+    today = now_bj().strftime("%Y-%m-%d")
+    st = "ok" if str(status).lower() in ("ok", "pass", "success", "true", "1") else "fail"
+    r.last_status = st
+    r.last_report = (summary or "")[:4000]
+    r.last_report_at = datetime.utcnow()
+    task = (db.query(Task)
+            .filter(Task.routine_id == r.id, Task.run_date == today)
+            .order_by(Task.id.desc()).first())
+    if task and task.status != "completed":
+        task.result = (f"【回填 {asof or today}】{summary}")[:8000]
+        task.status = "completed"
+        task.completed_at = datetime.utcnow()
+    log_message(db, "作业回填", f"{r.name}：{'OK' if st == 'ok' else 'FAIL'}｜{(summary or '')[:160]}",
+                None, task.id if task else None)
+    db.commit()
+    return task
+
+
+def sweep_routines(db: Session) -> int:
+    """到点建了单、过了宽限还没回填 → 写一条提醒（同一条只提醒一次）。"""
+    now = now_bj()
+    today = now.strftime("%Y-%m-%d")
+    n = 0
+    for r in db.query(Routine).filter(Routine.status == "active").all():
+        if (r.last_run_date or "") != today or r.last_status in ("ok", "fail", "skipped"):
+            continue
+        task = (db.query(Task).filter(Task.routine_id == r.id, Task.run_date == today)
+                .order_by(Task.id.desc()).first())
+        if not task or task.timeout_notified_at:
+            continue
+        if _minutes_late(r.at_time, now) < _grace(r):
+            continue
+        task.timeout_notified_at = datetime.utcnow()
+        log_message(db, "超时提醒",
+                    f"「{r.name}」过了宽限（{_grace(r)} 分钟）仍没回填，今天这步可能没跑成。",
+                    None, task.id)
+        r.last_status = "timeout"
+        n += 1
+    db.commit()
+    return n
+
+
+def routine_tick() -> int:
+    """后台每 ROUTINE_TICK_SEC 秒跑一次：补建到点的单 + 查未回填。"""
+    db = SessionLocal()
+    created = 0
+    try:
+        now = now_bj()
+        for r in _due_routines(db, now):
+            if _minutes_late(r.at_time, now) > ROUTINE_MAX_LATE_MIN:
+                # 服务停了大半天，别把早上的单一次性全补出来，只记一笔跳过
+                r.last_run_date = now.strftime("%Y-%m-%d")
+                r.last_status = "skipped"
+                db.commit()
+                continue
+            create_task_for_routine(db, r, now)
+            created += 1
+        sweep_routines(db)
+        return created
+    except Exception as e:
+        print(f"⚠️  例程扫描异常：{type(e).__name__}: {e}", file=sys.stderr)
+        return created
+    finally:
+        db.close()
+
+
+async def routine_loop():
+    while True:
+        try:
+            n = await asyncio.to_thread(routine_tick)
+            if n:
+                print(f"🗓️  例程：本次建单 {n} 条")
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            print(f"⚠️  例程循环异常：{e}", file=sys.stderr)
+        await asyncio.sleep(ROUTINE_TICK_SEC)
+
+
 async def timeout_loop():
     """后台循环。所有异常都在里面吞掉，绝不让它把服务带崩。"""
     while True:
@@ -911,15 +1097,19 @@ async def lifespan(_: FastAPI):
               f"每 {TIMEOUT_SWEEP_SEC} 秒扫一次（负数=关闭该项）")
     else:
         print("⏱️  超时提醒已关闭（两个阈值都是负数）")
+    scheduler = asyncio.create_task(routine_loop())
+    print(f"🗓️  例程调度已启动：每 {ROUTINE_TICK_SEC} 秒扫一次，按北京时间建单；"
+          f"迟到超过 {ROUTINE_MAX_LATE_MIN} 分钟只记跳过")
     try:
         yield
     finally:
-        if sweeper is not None:
-            sweeper.cancel()
-            try:
-                await sweeper
-            except asyncio.CancelledError:
-                pass
+        for task in (sweeper, scheduler):
+            if task is not None:
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
 
 
 app = FastAPI(title="AI Group OS", lifespan=lifespan)
@@ -1003,6 +1193,7 @@ async def healthz(db: Session = Depends(get_db)):
         "tasks": db.query(Task).count(),
         "subtasks": db.query(SubTask).count(),
         "projects": db.query(Project).count(),
+        "routines": db.query(Routine).count(),
         "project_docs": db.query(ProjectDoc).count(),
         "primary_project": (_primary_project(db).name if _primary_project(db) else ""),
         "ai_engines": len(ai_engine.SPECS),
@@ -2731,8 +2922,29 @@ def import_project_payload(db: Session, payload: dict):
             excerpt=(d.get("excerpt") or "")[:PROJECT_EXCERPT_LIMIT],
         ))
         n += 1
+    rn = 0
+    for rt in (payload.get("routines") or []):
+        if not isinstance(rt, dict) or not (rt.get("code") or "").strip():
+            continue
+        obj = db.query(Routine).filter(Routine.code == rt["code"]).first()
+        if not obj:
+            obj = Routine(code=rt["code"][:40])
+            db.add(obj)
+        obj.project_id = p.id
+        obj.name = (rt.get("name") or rt["code"])[:80]
+        obj.at_time = (rt.get("at_time") or "09:00")[:5]
+        obj.weekdays = rt.get("weekdays") or "1,2,3,4,5"
+        obj.checklist = rt.get("checklist") or ""
+        try:
+            obj.grace_minutes = int(rt.get("grace_minutes") or 15)
+        except (TypeError, ValueError):
+            obj.grace_minutes = 15
+        obj.status = rt.get("status") or "active"
+        db.flush()
+        rn += 1
+    _ensure_project_token(db, p)
     db.commit()
-    return p, n
+    return p, n, rn
 
 
 @app.get("/projects")
@@ -2871,12 +3083,164 @@ async def import_project(request: Request, db: Session = Depends(get_db)):
         payload = json.loads(raw.decode("utf-8", errors="replace"))
         if not isinstance(payload, dict):
             raise ValueError("项目包必须是 JSON 对象")
-        p, n = import_project_payload(db, payload)
+        p, n, rn = import_project_payload(db, payload)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
-    audit(db, me, "导入项目包", "project", p.id, f"{p.name}：资料 {n} 篇", request)
+    audit(db, me, "导入项目包", "project", p.id, f"{p.name}：资料 {n} 篇、例程 {rn} 条", request)
     db.commit()
     return RedirectResponse(f"/projects?imported={p.name}&docs={n}", status_code=303)
+
+
+# --------------------------------------------------------------------------- v3.9 例程页面与回填接口
+ROUTINE_STATE_TEXT = {"": "未到点", "pending": "已建单·待回填", "ok": "已回填·通过",
+                      "fail": "已回填·失败", "timeout": "超时未回填", "skipped": "今日跳过"}
+ROUTINE_STATE_COLOR = {"": "#95a5a6", "pending": "#f39c12", "ok": "#27ae60",
+                       "fail": "#e74c3c", "timeout": "#e67e22", "skipped": "#7f8c8d"}
+
+
+def _routine_state_today(r: Routine, today: str) -> str:
+    if (r.last_run_date or "") != today:
+        return ""
+    return r.last_status or "pending"
+
+
+@app.get("/routines")
+def routines_page(request: Request, db: Session = Depends(get_db)):
+    me = get_user_optional(request, db)
+    if not me:
+        return RedirectResponse("/login", status_code=303)
+    now = now_bj()
+    today = now.strftime("%Y-%m-%d")
+    rows = db.query(Routine).order_by(Routine.at_time, Routine.id).all()
+    done = sum(1 for r in rows if _routine_state_today(r, today) in ("ok", "fail", "skipped"))
+    body_rows = ""
+    for r in rows:
+        st = _routine_state_today(r, today) if r.status == "active" else "paused"
+        text = ROUTINE_STATE_TEXT.get(st, "已暂停")
+        color = ROUTINE_STATE_COLOR.get(st, "#95a5a6")
+        proj = db.query(Project).filter(Project.id == r.project_id).first()
+        last = r.last_report_at.strftime("%m-%d %H:%M") if r.last_report_at else "—"
+        ops = ""
+        if is_admin(me):
+            if r.status == "active":
+                ops += (f'<form method="post" action="/routines/{r.id}/run" style="display:inline">'
+                        f'<button class="btn btn-sm" type="submit">立即建单</button></form> '
+                        f'<form method="post" action="/routines/{r.id}/skip" style="display:inline">'
+                        f'<button class="btn btn-ghost btn-sm" type="submit">今日跳过</button></form> '
+                        f'<form method="post" action="/routines/{r.id}/toggle" style="display:inline">'
+                        f'<button class="btn btn-ghost btn-sm" type="submit">暂停</button></form>')
+            else:
+                ops += (f'<form method="post" action="/routines/{r.id}/toggle" style="display:inline">'
+                        f'<button class="btn btn-sm" type="submit">恢复</button></form>')
+        body_rows += (
+            f'<tr><td style="white-space:nowrap">{esc(r.at_time)}</td>'
+            f'<td>{esc(r.name)}<div class="muted" style="font-size:12px">'
+            f'{esc(proj.name) if proj else "—"} · {esc(r.code)}</div></td>'
+            f'<td><span class="badge" style="background:{color}">{esc(text)}</span></td>'
+            f'<td class="muted" style="font-size:12px">{esc(last)}</td><td>{ops}</td></tr>'
+        )
+    if not rows:
+        body_rows = ('<tr><td colspan="5" class="muted">还没有例程。'
+                     '导入项目包时会一起带进来。</td></tr>')
+    token_box = ""
+    p = _primary_project(db)
+    if is_admin(me) and p:
+        tok = _ensure_project_token(db, p)
+        base = str(request.base_url).rstrip("/")
+        token_box = (
+            f'<div class="card"><h3>回填令牌（{esc(p.name)}）</h3>'
+            f'<p class="muted">外部脚本跑完后用这个令牌回填。别发到群里。</p>'
+            f'<pre style="white-space:pre-wrap;word-break:break-all;margin:8px 0">'
+            f'X-Project-Token: {esc(tok)}</pre>'
+            f'<pre style="white-space:pre-wrap;word-break:break-all;margin:0;font-size:12px">'
+            f'curl -X POST \'{base}/api/routines/CODE/report\' \\\n'
+            f'  -H "X-Project-Token: {esc(tok)}" -H "Content-Type: application/json" \\\n'
+            f'  -d \'{{"status":"ok","summary":"09:00 自检通过，闸门 7/7","asof":"2026-12-31 09:03"}}\'</pre>'
+            f'</div>'
+        )
+    notice = ""
+    q = request.query_params
+    if q.get("ok"):
+        notice = f'<div class="notice ok">{esc(q.get("ok"))}</div>'
+    body = (
+        f'<h2>例程</h2>'
+        f'<p class="muted">平台接管的是「调度与账目」：到点自动建单、没回填就提醒、回填后记结果。'
+        f'真正跑脚本的仍是你原来那套环境。北京时间 {now.strftime("%Y-%m-%d %H:%M")}，'
+        f'今天已完成 {done}/{len(rows)}。</p>'
+        f'{notice}<div class="card"><table>'
+        f'<tr><th>时间</th><th>作业</th><th>今日状态</th><th>最近回填</th><th>操作</th></tr>'
+        f'{body_rows}</table></div>{token_box}'
+    )
+    return HTMLResponse(render("例程", body, me, active="/routines", unread=unread_count(db, me)))
+
+
+@app.post("/routines/{rid}/toggle")
+def routine_toggle(rid: int, request: Request, db: Session = Depends(get_db)):
+    me = get_user_optional(request, db)
+    if not is_admin(me):
+        return RedirectResponse("/login", status_code=303)
+    r = db.query(Routine).filter(Routine.id == rid).first()
+    if not r:
+        raise HTTPException(status_code=404, detail="例程不存在")
+    r.status = "paused" if r.status == "active" else "active"
+    audit(db, me, "切换例程", "routine", r.id, f"{r.name} → {r.status}", request)
+    db.commit()
+    on_off = "已暂停" if r.status == "paused" else "已恢复"
+    return RedirectResponse(f"/routines?ok={r.name} {on_off}", status_code=303)
+
+
+@app.post("/routines/{rid}/run")
+def routine_run(rid: int, request: Request, db: Session = Depends(get_db)):
+    me = get_user_optional(request, db)
+    if not is_admin(me):
+        return RedirectResponse("/login", status_code=303)
+    r = db.query(Routine).filter(Routine.id == rid).first()
+    if not r:
+        raise HTTPException(status_code=404, detail="例程不存在")
+    today = now_bj().strftime("%Y-%m-%d")
+    if (r.last_run_date or "") == today:
+        return RedirectResponse(f"/routines?ok={r.name} 今天已经建过单了", status_code=303)
+    t = create_task_for_routine(db, r)
+    audit(db, me, "手动建单", "routine", r.id, f"{r.name} → 任务 #{t.id}", request)
+    db.commit()
+    return RedirectResponse(f"/routines?ok={r.name} 已建单，任务 #{t.id}", status_code=303)
+
+
+@app.post("/routines/{rid}/skip")
+def routine_skip(rid: int, request: Request, db: Session = Depends(get_db)):
+    me = get_user_optional(request, db)
+    if not is_admin(me):
+        return RedirectResponse("/login", status_code=303)
+    r = db.query(Routine).filter(Routine.id == rid).first()
+    if not r:
+        raise HTTPException(status_code=404, detail="例程不存在")
+    r.last_run_date = now_bj().strftime("%Y-%m-%d")
+    r.last_status = "skipped"
+    audit(db, me, "跳过例程", "routine", r.id, f"{r.name} 今日跳过", request)
+    db.commit()
+    return RedirectResponse(f"/routines?ok={r.name} 今日已标记跳过", status_code=303)
+
+
+@app.post("/api/routines/{code}/report")
+async def routine_report(code: str, request: Request, db: Session = Depends(get_db)):
+    """外部脚本回填入口。用项目令牌鉴权，不依赖登录 Cookie。"""
+    tok = (request.headers.get("x-project-token") or "").strip()
+    r = db.query(Routine).filter(Routine.code == code).first()
+    if not r:
+        return JSONResponse({"ok": False, "error": "没有这条例程"}, status_code=404)
+    p = db.query(Project).filter(Project.id == r.project_id).first()
+    if not tok or not p or tok != (p.webhook_token or "x"):
+        return JSONResponse({"ok": False, "error": "回填令牌不对"}, status_code=403)
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+    task = apply_routine_report(db, r, body.get("status", "ok"),
+                                str(body.get("summary") or ""), str(body.get("asof") or ""))
+    return JSONResponse({"ok": True, "routine": r.code, "status": r.last_status,
+                         "task_id": task.id if task else None})
 
 
 @app.exception_handler(404)

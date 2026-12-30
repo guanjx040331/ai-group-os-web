@@ -140,6 +140,49 @@ PROJECT = {
 }
 
 
+# 每日作业链（北京时间，周一到周五）。平台按点建单，脚本回填；平台不执行。
+ROUTINES = [
+    {"code": "pre_market_check", "name": "09:00 盘前全链路自检", "at_time": "09:00",
+     "grace_minutes": 25,
+     "checklist": "跑全链路自检并重建发布 App。休市只输出「今日休市，自检跳过」，不写表不推送。"
+                  "条件单台账校验八档齐全、买1>买2>买3、止损价低于买3、止损1>止损2>止损3、止盈1高于买1，"
+                  "结构性错误立即推送。ETF 全景新鲜度：手机超 30 小时未推送即 FAIL。结果必须含「分析」「改善」两段，"
+                  "所有数字来自脚本输出。"},
+    {"code": "pre_collect", "name": "09:26 盘前采集", "at_time": "09:26", "grace_minutes": 12,
+     "checklist": "写 518880 盘前数据与隔夜外部信息、000216/000217 净值；只写数据，不重建不发布，全程静默。"
+                  "先跑 universe_gate.py 只认退出码；task_state 幂等；写表失败重试不超一次。"},
+    {"code": "open_refresh", "name": "09:31 开盘刷新", "at_time": "09:31", "grace_minutes": 12,
+     "checklist": "跑 market_temp / zt_pool / theme_track / flow_direction，过七门闸门才输出下单参数（资金流是第 7 门）。"
+                  "固定 app_id 不新建；推送 ≤14 行；所有飞书消息走 bot_push.py。"},
+    {"code": "ledger_0931", "name": "09:31 台账刷新 + 发布", "at_time": "09:31", "grace_minutes": 20,
+     "checklist": "台账全表刷新后重建发布手机端 App，固定 app_id。BUILD_FAIL 重试一次；DEPLOY_FAIL 或超时隔 30 秒重试一次。"
+                  "成功只回一行摘要。"},
+    {"code": "ledger_1135", "name": "11:35 台账刷新 + 发布", "at_time": "11:35", "grace_minutes": 20,
+     "checklist": "同 09:31 轮：全表刷新、重建发布、回一行摘要。失败重试不超一次。"},
+    {"code": "cond_eval_1140", "name": "11:40 条件单建议评估", "at_time": "11:40", "grace_minutes": 12,
+     "checklist": "买入价/份数/止盈止损/状态一律现读条件单台账（旧固定数值作废，待挂单档视为未生效）。"
+                  "命中先写信号收件箱再推送；未命中完全静默；同条件当天不重复推送。"},
+    {"code": "ledger_1435", "name": "14:35 台账刷新 + 发布", "at_time": "14:35", "grace_minutes": 20,
+     "checklist": "同 09:31 轮：全表刷新、重建发布、回一行摘要。失败重试不超一次。"},
+    {"code": "cond_eval_1440", "name": "14:40 条件单建议评估", "at_time": "14:40", "grace_minutes": 12,
+     "checklist": "现读台账再评估；命中先写收件箱再推送，未命中静默；不得代下单、不得改台账。"},
+    {"code": "intraday_sim", "name": "14:56 盘中模拟", "at_time": "14:56", "grace_minutes": 10,
+     "checklist": "intraday_daily.py --write 按 SA 规则回放：跌破当日 VWAP-0.4% 买入、回到 VWAP 卖出、止损 -0.4%、14:50 强平。"
+                  "只记第一轮；禁止事后挑最赚标的或改历史行。完成后记账、刷新 App、推一行结果。"},
+    {"code": "close_pipeline", "name": "15:05 收盘全流程", "at_time": "15:05", "grace_minutes": 35,
+     "checklist": "按序完成行情、资金面、批量引擎、每日扫描、模拟跟单、App 发布。上游失败在摘要首行点名。"
+                  "SAME_BATCH_FAIL / SCAN_STALE 是正常红，照实上报不得凑绿。推送 ≤16 行。"},
+    {"code": "ledger_1535", "name": "15:35 台账刷新 + 池日线", "at_time": "15:35", "grace_minutes": 25,
+     "checklist": "全表刷新 + 重建发布；≥15:30 额外跑 pool_refresh.py 只追加新 K 线、不改历史，退出码 0 为通过，"
+                  "非 0 立即推「池日线刷新失败」。"},
+    {"code": "after_close_review", "name": "15:50 休盘复盘", "at_time": "15:50", "grace_minutes": 15,
+     "checklist": "etf_review.py 输出 25 列写复盘表，缺失写「-」，写完读回校验。聊天回复 3–5 句 ≤180 字，不得估算或硬编码旧价位。"},
+    {"code": "daily_finish", "name": "16:15 每日收尾", "at_time": "16:15", "grace_minutes": 20,
+     "checklist": "selfcheck_plus.py 自检（含凭据连续性）、daily_report.py 出每日结论、采集系统健康数据。"
+                  "发布必须走指定脚本并回读 app_deploy_ledger.csv 的 result 与 executor，禁止手拼命令。"},
+]
+
+
 def main():
     if len(sys.argv) < 2:
         print(__doc__, file=sys.stderr)
@@ -153,7 +196,11 @@ def main():
             docs.append(make_doc(root, rel))
         except Exception as e:                      # 单文件失败不影响整体
             print(f"跳过 {rel}：{e}", file=sys.stderr)
-    pack = {"project": project, "make_primary": True, "replace_docs": True, "docs": docs}
+    for r in ROUTINES:
+        r.setdefault("weekdays", "1,2,3,4,5")
+        r.setdefault("status", "active")
+    pack = {"project": project, "make_primary": True, "replace_docs": True,
+            "docs": docs, "routines": ROUTINES}
     out = json.dumps(pack, ensure_ascii=False, indent=1)
     sys.stdout.write(out)
     print(f"\n\n[打包完成] 文件 {len(docs)} 条，{len(out.encode()) / 1024:.0f} KB", file=sys.stderr)
