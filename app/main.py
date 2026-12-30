@@ -193,8 +193,16 @@ def startup_event():
 
 # 首页
 @app.get("/", response_class=HTMLResponse)
-async def home(request: Request):
-    return """
+async def home(request: Request, db: Session = Depends(get_db)):
+    try:
+        user = get_current_user(request, db)
+        welcome_html = f'<p>欢迎回来，{user.username}！</p><a href="/tasks" class="btn">进入任务管理</a>'
+    except:
+        welcome_html = '<a href="/login" class="btn">立即登录</a>'
+    
+    return f"""
+
+    
     <!DOCTYPE html>
     <html>
     <head>
@@ -224,7 +232,8 @@ async def home(request: Request):
                 <div class="feature">💬 消息通知系统 - 及时了解任务进展</div>
             </div>
             
-            <a href="/login" class="btn">立即登录</a>
+            {welcome_html}
+
         </div>
     </body>
     </html>
