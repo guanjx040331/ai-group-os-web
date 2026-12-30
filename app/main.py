@@ -1180,6 +1180,88 @@ def pipeline_blockers(db: Session, task: Task):
     return ["全部 AI 引擎都未配置（" + " / ".join(ai_engine.SPECS[n]["key_env"] for n in ai_engine.SPECS) + "）"]
 
 
+def _user(db: Session, user_id):
+    """取操作人用于写流水；账号被删也不影响执行（None 即可）。"""
+    return db.query(User).filter(User.id == user_id).first() if user_id else None
+
+
+async def run_ai_pipeline(task_id: int):
+    """
+    后台按顺序真实调用 AI（v3.2.1 重写版）。
+
+    三条硬约束：
+    1. 短事务 + 按主键 UPDATE，不长期持有 ORM 对象 —— 任务被重置/删除时不会 StaleDataError；
+    2. 整段 try/except 兜底 —— 后台任何异常只写日志，绝不把 500 抛回派发请求；
+    3. 引擎回退必须留痕 —— 原定引擎没配密钥时按 FALLBACK_ORDER 换人，并写进 subtasks.provider 与消息流水，
+       页面上显示为「Kimi（回退，原定 DeepSeek）」，不许冒充。
+    """
+    db = SessionLocal()
+    try:
+        task = db.query(Task).filter(Task.id == task_id).first()
+        if not task:
+            return
+        creator_id, task_title, task_desc = task.created_by, task.title, task.description
+        order = [(x.id, x.title) for x in _subtask_sequence(db, task_id)]
+        prev = []
+        for sub_id, sub_title in order:
+            cur = db.query(SubTask).filter(SubTask.id == sub_id).first()
+            if cur is None:                       # 已被重置/删除
+                return
+            if cur.status == "completed":
+                prev.append((sub_title, cur.result or ""))
+                continue
+            agent = db.query(Agent).filter(Agent.id == cur.assigned_to).first() if cur.assigned_to else None
+            planned = (agent.provider if agent and agent.provider else None) or "deepseek"
+            actual, fellback = ai_engine.pick(planned)
+            if not actual:
+                msg = "所有引擎都未配置密钥，无法执行"
+                db.query(SubTask).filter(SubTask.id == sub_id).update(
+                    {SubTask.status: "failed", SubTask.failed_at: datetime.utcnow(),
+                     SubTask.error_message: msg}, synchronize_session=False)
+                log_message(db, "AI 失败", f"「{sub_title}」{msg}", _user(db, creator_id), task_id, sub_id)
+                db.commit()
+                return
+            display = ai_engine.SPECS.get(actual, {}).get("display", actual)
+            planned_display = ai_engine.SPECS.get(planned, {}).get("display", planned)
+
+            db.query(SubTask).filter(SubTask.id == sub_id).update(
+                {SubTask.status: "in_progress", SubTask.started_at: datetime.utcnow(),
+                 SubTask.provider: actual}, synchronize_session=False)
+            tip = f"（原定 {planned_display} 未配密钥，按回退顺序改用 {display}）" if fellback else ""
+            log_message(db, "AI 呼叫", f"「{sub_title}」交给 {display} 执行{tip}。",
+                        _user(db, creator_id), task_id, sub_id)
+            db.commit()
+
+            try:
+                text = await ai_engine.chat(actual, _ai_prompt_raw(task_title, task_desc, sub_title, prev))
+            except Exception as e:
+                msg = (str(e) if isinstance(e, ai_engine.AIError) else f"{type(e).__name__}: {e}")[:1000]
+                db.query(SubTask).filter(SubTask.id == sub_id).update(
+                    {SubTask.status: "failed", SubTask.failed_at: datetime.utcnow(),
+                     SubTask.error_message: msg}, synchronize_session=False)
+                log_message(db, "AI 失败", f"「{sub_title}」调用 {display} 失败：{msg}",
+                            _user(db, creator_id), task_id, sub_id)
+                db.commit()
+                return
+
+            db.query(SubTask).filter(SubTask.id == sub_id).update(
+                {SubTask.status: "completed", SubTask.completed_at: datetime.utcnow(),
+                 SubTask.result: text, SubTask.error_message: None},
+                synchronize_session=False)
+            log_message(db, "AI 产出", f"「{sub_title}」由 {display} 完成，产出 {len(text)} 字。{tip}",
+                        _user(db, creator_id), task_id, sub_id)
+            db.commit()
+            prev.append((sub_title, text))
+
+        task = db.query(Task).filter(Task.id == task_id).first()
+        if task:
+            _maybe_complete_task(db, task, _user(db, creator_id))
+    except Exception as e:
+        print(f"⚠️  AI 流水线异常（task={task_id}）：{type(e).__name__}: {e}", file=sys.stderr)
+    finally:
+        db.close()
+
+
 def _ai_prompt_raw(task_title: str, task_desc: str, sub_title: str, prev: list) -> str:
     ctx = "\n\n".join(f"【{t}】\n{(r or '')[:800]}" for t, r in prev) or "（这是第一步）"
     hint = AI_STEP_HINT.get(sub_title, "完成本步骤。")
@@ -1511,14 +1593,33 @@ async def admin_providers(request: Request, db: Session = Depends(get_db)):
           </td>
         </tr>
         """
-    bound = ", ".join(
+    opts = "".join(f'<option value="{k}">{esc(v["display"])}</option>' for k, v in ai_engine.SPECS.items())
+    bind_rows = ""
+    for a in db.query(Agent).order_by(Agent.id).all():
+        cur = a.provider or ""
+        sel = f'<select name="provider" style="padding:8px;border-radius:8px;border:1px solid #ddd">'
+        sel += f'<option value=""{" selected" if not cur else ""}>未绑定</option>'
+        for k, v in ai_engine.SPECS.items():
+            sel += f'<option value="{k}"{" selected" if cur == k else ""}>{esc(v["display"])}</option>'
+        sel += "</select>"
+        bind_rows += f"""
+        <tr>
+          <td><strong>{esc(a.name)}</strong><br><span class="muted">{esc(a.role)}</span></td>
+          <td><form method="post" action="/admin/agents/{a.id}/provider" style="display:flex;gap:8px;align-items:center">
+              {sel}<button class="btn btn-sm" style="background:#3498db">保存</button></form></td>
+        </tr>
+        """
+    bound = "，".join(
         f"{a.name}→{ai_engine.SPECS.get(a.provider or '', {}).get('display', a.provider or '未绑定')}"
         for a in db.query(Agent).order_by(Agent.id).all()
     )
     body = f"""
     <h2 style="margin-bottom:8px;color:#2c3e50">AI 引擎</h2>
     {AI_ENGINE_HELP}
-    <p class="muted">员工绑定：{esc(bound)}</p>
+    <p class="muted">当前绑定：{esc(bound)}</p>
+    <h3 style="margin:16px 0 8px;color:#2c3e50">员工 → 引擎绑定</h3>
+    <p class="muted">哪一步用哪家，在这里改。改完保存即生效（只影响之后派发的任务）。</p>
+    <table class="table"><thead><tr><th>员工</th><th>使用引擎</th></tr></thead><tbody>{bind_rows}</tbody></table>
     <table class="table">
       <thead><tr><th>引擎</th><th>密钥</th><th>模型</th><th>接口</th><th>操作</th></tr></thead>
       <tbody>{rows}</tbody>
@@ -1527,6 +1628,25 @@ async def admin_providers(request: Request, db: Session = Depends(get_db)):
     豆包还需要把 Ark 控制台的推理接入点 ID 设到 <code>DOUBAO_MODEL</code>。改完 Railway 会重启一次，密钥即生效。</p>
     """
     return render("AI 引擎", body, me, notice_from(request), "/admin/providers")
+
+
+@app.post("/admin/agents/{agent_id}/provider")
+async def admin_bind_agent(agent_id: int, request: Request, db: Session = Depends(get_db)):
+    me, gate = admin_gate(request, db)
+    if gate:
+        return gate
+    agent = db.query(Agent).filter(Agent.id == agent_id).first()
+    if not agent:
+        return RedirectResponse(url="/admin/providers?err=员工不存在", status_code=303)
+    form = await request.form()
+    provider = (form.get("provider") or "").strip()
+    if provider and provider not in ai_engine.SPECS:
+        return RedirectResponse(url="/admin/providers?err=未知引擎", status_code=303)
+    agent.provider = provider or None
+    log_message(db, "引擎绑定", f"管理员「{me.username}」把「{agent.name}」的引擎改为 {provider or '未绑定'}。", me)
+    db.commit()
+    tip = f"「{agent.name}」已切到 {ai_engine.SPECS.get(provider, {}).get('display', '未绑定')}"
+    return RedirectResponse(url="/admin/providers?ok=" + url_quote(tip), status_code=303)
 
 
 @app.post("/admin/providers/{name}/test")

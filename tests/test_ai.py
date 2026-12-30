@@ -52,7 +52,7 @@ def main():
     r = c.get("/admin/providers")
     check("AI 引擎页 200", r.status_code == 200, r.status_code)
     check("至少一家显示已配置", "已配置" in r.text)
-    r = c.post("/admin/providers/deepseek/test")
+    r = c.post("/admin/providers/kimi/test")
     loc = r.headers.get("location", "")
     check("连通测试通过", r.status_code == 303 and "ok=" in loc, loc[:100])
 
