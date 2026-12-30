@@ -260,7 +260,11 @@ def main():
     plain_cli = httpx.Client(base_url=base, follow_redirects=False, timeout=30)
     r = plain_cli.post("/login", data={"username": "admin", "password": admin_pw})
     sc = r.headers.get("set-cookie", "")
-    check("http 登录不带 Secure（本地调试可用）", "secure" not in sc.lower(), sc[:120])
+    if base.startswith("http://"):
+        check("本地 http 登录不带 Secure（否则 localhost 调试登不上）", "secure" not in sc.lower(), sc[:120])
+    else:
+        # 线上走 Railway 边缘 TLS，代理会一律注入 x-forwarded-proto: https，所以必须带 Secure
+        check("线上登录一律带 Secure（代理注入 https）", "secure" in sc.lower(), sc[:120])
 
     print("[14] 用户管理")
     r = c2.get("/admin/users")
