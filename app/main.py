@@ -9,7 +9,7 @@ AI Group OS · v3.2
 """
 from fastapi import FastAPI, Request, Depends, HTTPException
 from fastapi.responses import HTMLResponse, RedirectResponse, JSONResponse, StreamingResponse
-from sqlalchemy import create_engine, Column, Integer, String, Text, DateTime, ForeignKey, text
+from sqlalchemy import create_engine, Column, Integer, String, Text, DateTime, ForeignKey, text, Boolean
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import sessionmaker, Session, relationship
 from datetime import datetime, timedelta
@@ -34,7 +34,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ai as ai_engine
 
 # --------------------------------------------------------------------------- 配置
-APP_VERSION = "v3.7"
+APP_VERSION = "v3.8"
 
 # ---- 派发并发上限：防"点十下发四十次调用"把预算烧穿 ----
 # 同时最多跑几个任务；多出来的排队等前面跑完（不是拒绝，也不是静默丢弃）
@@ -256,6 +256,8 @@ class Task(Base):
     completed_at = Column(DateTime, nullable=True)
     # v3.7：超时提醒时间戳，避免同一个任务被反复提醒
     timeout_notified_at = Column(DateTime, nullable=True)
+    # v3.8：任务归属项目（旧库由启动迁移补齐；为空时按主项目处理）
+    project_id = Column(Integer, ForeignKey("projects.id"), nullable=True)
     creator = relationship("User", back_populates="tasks")
     subtasks = relationship("SubTask", back_populates="task", cascade="all, delete-orphan")
 
@@ -293,6 +295,35 @@ class Message(Base):
     receiver_id = Column(Integer, ForeignKey("agents.id"), nullable=True)
     task_id = Column(Integer, ForeignKey("tasks.id"), nullable=True)
     subtask_id = Column(Integer, ForeignKey("subtasks.id"), nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class Project(Base):
+    """v3.8：项目层。个人金融这类"长期主战场"要有个容器，任务挂在它下面，AI 才知道自己在给谁干活。"""
+    __tablename__ = "projects"
+    id = Column(Integer, primary_key=True, index=True)
+    code = Column(String, unique=True, index=True)   # 短代号，如 finance
+    name = Column(String)
+    brief = Column(Text, default="")      # 项目背景与目标（会注入 AI 提示）
+    rules = Column(Text, default="")      # 纪律/约束条目（同样注入）
+    status = Column(String, default="active")   # active / archived
+    is_primary = Column(Boolean, default=False)  # 主项目：未指定项目的任务默认用它
+    source_path = Column(String, default="")     # 原始资料所在位置（仅供参考，平台不读它）
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow)
+
+
+class ProjectDoc(Base):
+    """v3.8：项目资料索引。文本类存正文（有上限），二进制/大数据只登记元数据。"""
+    __tablename__ = "project_docs"
+    id = Column(Integer, primary_key=True, index=True)
+    project_id = Column(Integer, ForeignKey("projects.id"), index=True)
+    title = Column(String)
+    category = Column(String, default="文档")   # 文档 / 纪律 / 台账 / 代码 / 数据 / 报告
+    path = Column(String, default="")
+    ext = Column(String, default="")
+    size = Column(Integer, default=0)
+    excerpt = Column(Text, default="")          # 正文或摘要
     created_at = Column(DateTime, default=datetime.utcnow)
 
 
@@ -628,7 +659,7 @@ __BODY__
 </body>
 </html>"""
 
-NAV_ITEMS = [("/", "首页"), ("/agents", "AI 员工"), ("/tasks", "任务"),
+NAV_ITEMS = [("/", "首页"), ("/projects", "项目"), ("/agents", "AI 员工"), ("/tasks", "任务"),
              ("/board", "看板"), ("/stats", "统计"), ("/messages", "消息")]
 
 
@@ -670,7 +701,8 @@ def render(title: str, body: str, user: Optional[User] = None, notice: str = "",
 REQUIRED_COLUMNS = {
     "users": [("token_version", "INTEGER DEFAULT 0"), ("last_read_at", "DATETIME")],
     "agents": [("provider", "TEXT")],
-    "tasks": [("result", "TEXT"), ("completed_at", "DATETIME"), ("timeout_notified_at", "DATETIME")],
+    "tasks": [("result", "TEXT"), ("completed_at", "DATETIME"), ("timeout_notified_at", "DATETIME"),
+              ("project_id", "INTEGER")],
     "subtasks": [
         ("error_message", "TEXT"),
         ("started_at", "DATETIME"),
@@ -941,7 +973,17 @@ async def home(request: Request, db: Session = Depends(get_db)):
     warn = ""
     if user.id in DEFAULT_PW_USERS:
         warn = '<div class="warn">⚠️ 你正在使用默认口令，任何人试一下就能进你的系统。请立刻 <a href="/account/password">修改密码</a>。</div>'
-    return render("首页", warn + body, user, notice_from(request), "/", unread=unread_count(db, user))
+    pp = _primary_project(db)
+    project_block = ""
+    if pp:
+        d_n, t_n = _project_stats(db, pp.id)
+        project_block = (
+            f'<div class="card" style="border-left:4px solid #6366f1">'
+            f'<h3 style="margin-top:0">主项目 · <a href="/projects/{pp.id}">{esc(pp.name)}</a></h3>'
+            f'<p class="muted" style="margin:4px 0 0">资料 {d_n} 篇 · 任务 {t_n} 条 · '
+            f'新任务默认挂这里，AI 每一步都会读到它的背景与纪律</p></div>'
+        )
+    return render("首页", warn + project_block + body, user, notice_from(request), "/", unread=unread_count(db, user))
 
 
 @app.get("/healthz")
@@ -960,6 +1002,9 @@ async def healthz(db: Session = Depends(get_db)):
         "users": db.query(User).count(),
         "tasks": db.query(Task).count(),
         "subtasks": db.query(SubTask).count(),
+        "projects": db.query(Project).count(),
+        "project_docs": db.query(ProjectDoc).count(),
+        "primary_project": (_primary_project(db).name if _primary_project(db) else ""),
         "ai_engines": len(ai_engine.SPECS),
         "ai_configured": ai_engine.any_configured(),
     }
@@ -1222,6 +1267,7 @@ CREATE_BODY = """
     <div class="form-group"><label>优先级</label>
       <select name="priority"><option value="1">⭐ 低</option><option value="2">⭐⭐ 中</option><option value="3">⭐⭐⭐ 高</option></select>
     </div>
+    <div class="form-group"><label>所属项目</label>__PROJECT_OPTIONS__</div>
     <button class="btn" type="submit">创建任务</button>
   </form>
 </div>
@@ -1233,7 +1279,14 @@ async def create_task_page(request: Request, db: Session = Depends(get_db)):
     user = get_user_optional(request, db)
     if not user:
         return goto_login()
-    return render("新建任务", CREATE_BODY, user, notice_from(request), "/tasks")
+    rows = (db.query(Project).filter(Project.status == "active")
+            .order_by(Project.is_primary.desc(), Project.name).all())
+    opts = "".join(
+        f'<option value="{p.id}"{" selected" if p.is_primary else ""}>'
+        f'{esc(p.name)}{"（主项目）" if p.is_primary else ""}</option>' for p in rows
+    ) or '<option value="">（还没有项目，按主项目处理）</option>'
+    body = CREATE_BODY.replace("__PROJECT_OPTIONS__", f'<select name="project_id">{opts}</select>')
+    return render("新建任务", body, user, notice_from(request), "/tasks")
 
 
 @app.post("/tasks/create")
@@ -1250,7 +1303,15 @@ async def create_task(request: Request, db: Session = Depends(get_db)):
         priority = min(3, max(1, int(form.get("priority") or 1)))
     except ValueError:
         priority = 1
-    task = Task(title=title[:80], description=description, priority=priority, created_by=user.id, status="pending")
+    try:
+        pid = int(form.get("project_id") or 0)
+    except ValueError:
+        pid = 0
+    if not pid:                                   # 没选项目就挂主项目
+        pr = _primary_project(db)
+        pid = pr.id if pr else None
+    task = Task(title=title[:80], description=description, priority=priority, created_by=user.id,
+                status="pending", project_id=pid or None)
     db.add(task)
     db.commit()
     db.refresh(task)
@@ -1452,6 +1513,7 @@ async def task_detail(request: Request, task_id: int, db: Session = Depends(get_
       <div class="progress"><i style="width:{pct}%"></i></div>
       <div class="meta"><span>优先级 {'⭐' * (task.priority or 1)}</span><span>子任务 {finished}/{len(subs)}</span>
         <span>失败 {sum(1 for s in subs if s.status == "failed")}</span><span>耗时 {_duration_text(task)}</span>
+        <span>{_task_project_chip(db, task)}</span>
         <span>创建 {task.created_at.strftime('%Y-%m-%d %H:%M')}</span></div>
       {action_block}
       <div style="margin-top:10px">{reset_block}
@@ -1560,6 +1622,7 @@ async def _run_pipeline_body(task_id: int):
         if not task:
             return
         creator_id, task_title, task_desc = task.created_by, task.title, task.description
+        project_ctx = _project_context(db, task)      # v3.8：把所属项目（默认主项目）的背景注入每一步提示
         order = [(x.id, x.title) for x in _subtask_sequence(db, task_id)]
         prev = []
         for sub_id, sub_title in order:
@@ -1592,7 +1655,7 @@ async def _run_pipeline_body(task_id: int):
             db.commit()
 
             try:
-                text = await ai_engine.chat(actual, _ai_prompt_raw(task_title, task_desc, sub_title, prev))
+                text = await ai_engine.chat(actual, _ai_prompt_raw(task_title, task_desc, sub_title, prev, project_ctx))
             except Exception as e:
                 msg = (str(e) if isinstance(e, ai_engine.AIError) else f"{type(e).__name__}: {e}")[:1000]
                 db.query(SubTask).filter(SubTask.id == sub_id).update(
@@ -1621,10 +1684,12 @@ async def _run_pipeline_body(task_id: int):
         db.close()
 
 
-def _ai_prompt_raw(task_title: str, task_desc: str, sub_title: str, prev: list) -> str:
+def _ai_prompt_raw(task_title: str, task_desc: str, sub_title: str, prev: list, project_ctx: str = "") -> str:
     ctx = "\n\n".join(f"【{t}】\n{(r or '')[:800]}" for t, r in prev) or "（这是第一步）"
     hint = AI_STEP_HINT.get(sub_title, "完成本步骤。")
+    head = (project_ctx + "\n\n") if project_ctx else ""
     return (
+        head +
         f"任务标题：{task_title}\n"
         f"任务描述：{task_desc or '（无）'}\n\n"
         f"前序产出：\n{ctx}\n\n"
@@ -1634,7 +1699,57 @@ def _ai_prompt_raw(task_title: str, task_desc: str, sub_title: str, prev: list) 
     )
 
 
-# --------------------------------------------------------------------------- 任务动作
+# --------------------------------------------------------------------------- v3.8 项目层
+PROJECT_EXCERPT_LIMIT = 6000      # 单篇资料入库正文上限（字符），防止把库撑爆
+PROJECT_IMPORT_LIMIT = 20 * 1024 * 1024   # 导入包上限 20MB
+
+
+def _primary_project(db: Session):
+    """主项目：新任务没指定项目时用它。只允许一个。"""
+    return (db.query(Project)
+            .filter(Project.status == "active", Project.is_primary == True)   # noqa: E712
+            .first())
+
+
+def _project_of_task(db: Session, task):
+    """任务归属项目：显式指定优先，没指定就落到主项目（这就是"接入 AI 时直接做这个项目"）。"""
+    pid = getattr(task, "project_id", None) if task is not None else None
+    if pid:
+        p = db.query(Project).filter(Project.id == pid).first()
+        if p:
+            return p
+    return _primary_project(db)
+
+
+def _project_context(db: Session, task) -> str:
+    """把项目背景与纪律压成一段提示词前缀。没项目就返回空串，不改变原有行为。"""
+    p = _project_of_task(db, task)
+    if not p:
+        return ""
+    parts = [f"【所属项目：{p.name}{'（主项目）' if p.is_primary else ''}】"]
+    if (p.brief or "").strip():
+        parts.append("项目背景与目标：\n" + p.brief.strip()[:1500])
+    if (p.rules or "").strip():
+        parts.append("必须遵守的项目纪律与约束：\n" + p.rules.strip()[:1500])
+    parts.append("以上是任务所处的项目背景，产出要贴合它；若与任务描述冲突，以任务描述为准。")
+    return "\n".join(parts)
+
+
+def _project_stats(db: Session, project_id: int):
+    docs = db.query(ProjectDoc).filter(ProjectDoc.project_id == project_id).count()
+    tasks = db.query(Task).filter(Task.project_id == project_id).count()
+    return docs, tasks
+
+
+def _task_project_chip(db: Session, task) -> str:
+    """任务详情页上的项目标签：项目名 + 是否主项目。"""
+    p = _project_of_task(db, task)
+    if not p:
+        return "项目 —"
+    return f'项目 <a href="/projects/{p.id}">{esc(p.name)}</a>{" · 主项目" if p.is_primary else ""}'
+
+
+
 @app.post("/tasks/{task_id}/dispatch")
 async def dispatch_task(task_id: int, request: Request, bg: BackgroundTasks,
                         db: Session = Depends(get_db)):
@@ -2572,6 +2687,196 @@ async def admin_sweep_timeouts(request: Request, db: Session = Depends(get_db)):
     return JSONResponse({"ok": True, "created": n,
                          "sub_minutes": TIMEOUT_SUB_MIN if sub_v is None else sub_v,
                          "task_minutes": TIMEOUT_TASK_MIN if task_v is None else task_v})
+
+
+# --------------------------------------------------------------------------- v3.8 项目
+PRIMARY_BADGE = ('<span style="background:#6366f1;color:#fff;padding:2px 8px;'
+                 'border-radius:999px;font-size:12px;vertical-align:middle">主项目</span>')
+
+
+def import_project_payload(db: Session, payload: dict):
+    """把一份项目包写进库（幂等：同 code 覆盖）。返回 (项目, 资料条数)。"""
+    pj = payload.get("project") or {}
+    code = (pj.get("code") or "").strip()
+    if not code:
+        raise ValueError("项目包缺少 project.code")
+    p = db.query(Project).filter(Project.code == code).first()
+    if not p:
+        p = Project(code=code, name=code)
+        db.add(p)
+        db.flush()
+    p.name = (pj.get("name") or code)[:120]
+    p.brief = pj.get("brief") or ""
+    p.rules = pj.get("rules") or ""
+    p.source_path = (pj.get("source_path") or "")[:400]
+    p.status = pj.get("status") or "active"
+    p.updated_at = datetime.utcnow()
+    if payload.get("make_primary"):
+        db.query(Project).update({Project.is_primary: False}, synchronize_session=False)
+        p.is_primary = True
+    docs = payload.get("docs") or []
+    if payload.get("replace_docs", True):
+        db.query(ProjectDoc).filter(ProjectDoc.project_id == p.id).delete(synchronize_session=False)
+    n = 0
+    for d in docs:
+        if not isinstance(d, dict):
+            continue
+        db.add(ProjectDoc(
+            project_id=p.id,
+            title=(d.get("title") or "(无标题)")[:200],
+            category=(d.get("category") or "文档")[:20],
+            path=(d.get("path") or "")[:400],
+            ext=(d.get("ext") or "")[:10],
+            size=int(d.get("size") or 0),
+            excerpt=(d.get("excerpt") or "")[:PROJECT_EXCERPT_LIMIT],
+        ))
+        n += 1
+    db.commit()
+    return p, n
+
+
+@app.get("/projects")
+def projects_page(request: Request, db: Session = Depends(get_db)):
+    me = get_user_optional(request, db)
+    if not me:
+        return RedirectResponse("/login", status_code=303)
+    rows = (db.query(Project)
+            .order_by(Project.is_primary.desc(), Project.status, Project.id).all())
+    cards = ""
+    for p in rows:
+        docs_n, tasks_n = _project_stats(db, p.id)
+        badge = " " + PRIMARY_BADGE if p.is_primary else ""
+        muted = ' <span class="muted">（已归档）</span>' if p.status != "active" else ""
+        cards += (
+            f'<div class="card" style="border-left:4px solid '
+            f'{"#6366f1" if p.is_primary else "#cbd5e1"}">'
+            f'<h3 style="margin-top:0"><a href="/projects/{p.id}">{esc(p.name)}</a>{badge}{muted}</h3>'
+            f'<p class="muted">代号 {esc(p.code)} · 资料 {docs_n} 篇 · 任务 {tasks_n} 条</p>'
+            f'<p>{esc((p.brief or "（还没有背景说明）")[:180])}</p>'
+        )
+        if is_admin(me) and not p.is_primary and p.status == "active":
+            cards += (f'<form method="post" action="/projects/{p.id}/primary" style="display:inline">'
+                      f'<button class="btn" type="submit">设为主项目</button></form>')
+        cards += '</div>'
+    if not rows:
+        cards = ('<div class="card"><p>还没有项目。</p>'
+                 '<p class="muted">把项目包 JSON 传上来就能建；或者直接问我要一个。</p></div>')
+    admin_box = ""
+    if is_admin(me):
+        admin_box = (
+            '<div class="card"><h3>导入项目包（管理员）</h3>'
+            '<p class="muted">选一个 .json 项目包，同代号会整包覆盖（含资料）。上限 20MB。</p>'
+            '<form method="post" action="/admin/projects/import" enctype="multipart/form-data">'
+            '<input type="file" name="file" accept=".json,application/json" required> '
+            '<button class="btn" type="submit">导入</button></form></div>'
+        )
+    notice = ""
+    q = request.query_params
+    if q.get("imported"):
+        notice = f'<div class="notice ok">已导入「{esc(q.get("imported"))}」的资料 {esc(q.get("docs", "0"))} 篇。</div>'
+    body = f'<h2>项目</h2><p class="muted">任务挂在项目下；没指定项目的任务按主项目算，AI 每一步都会带上项目背景与纪律。</p>{notice}{cards}{admin_box}'
+    return HTMLResponse(render("项目", body, me, active="/projects", unread=unread_count(db, me)))
+
+
+@app.get("/projects/{project_id}")
+def project_detail(project_id: int, request: Request, db: Session = Depends(get_db)):
+    me = get_user_optional(request, db)
+    if not me:
+        return RedirectResponse("/login", status_code=303)
+    p = db.query(Project).filter(Project.id == project_id).first()
+    if not p:
+        raise HTTPException(status_code=404, detail="项目不存在")
+    docs = (db.query(ProjectDoc).filter(ProjectDoc.project_id == p.id)
+            .order_by(ProjectDoc.category, ProjectDoc.title).all())
+    groups: dict = {}
+    for d in docs:
+        groups.setdefault(d.category or "文档", []).append(d)
+    doc_html = ""
+    for cat, items in groups.items():
+        doc_html += f'<h4>{esc(cat)}（{len(items)}）</h4>'
+        for d in items:
+            size_kb = f"{d.size / 1024:.0f} KB" if d.size else ""
+            excerpt = d.excerpt or ""
+            if excerpt:
+                inner = (f'<pre style="white-space:pre-wrap;word-break:break-word;max-height:380px;'
+                         f'overflow:auto;margin:8px 0 0">{esc(excerpt)}</pre>')
+            else:
+                inner = '<p class="muted" style="margin:8px 0 0">（只登记了位置，未收录正文）</p>'
+            doc_html += (
+                f'<details style="margin:6px 0;padding:6px 10px;border-left:2px solid #cbd5e1">'
+                f'<summary style="cursor:pointer">{esc(d.title)}'
+                f' <span class="muted">· {esc(d.ext)} {size_kb}</span></summary>'
+                f'<p class="muted" style="margin:6px 0 0;font-size:12px">{esc(d.path)}</p>{inner}'
+                '</details>'
+            )
+    if not docs:
+        doc_html = '<p class="muted">还没有资料。管理员可以导入项目包。</p>'
+    task_rows = ""
+    for t in (db.query(Task).filter(Task.project_id == p.id)
+              .order_by(Task.id.desc()).limit(20).all()):
+        task_rows += (f'<tr><td>#{t.id}</td><td><a href="/tasks/{t.id}">{esc(t.title)}</a></td>'
+                      f'<td>{esc(TASK_STATUS_TEXT.get(t.status, t.status))}</td>'
+                      f'<td class="muted">{t.created_at.strftime("%m-%d %H:%M") if t.created_at else ""}</td></tr>')
+    task_box = (f'<table><tr><th>#</th><th>任务</th><th>状态</th><th>建单</th></tr>{task_rows}</table>'
+                if task_rows else '<p class="muted">这个项目下还没有任务。</p>')
+    admin_ops = ""
+    if is_admin(me) and not p.is_primary:
+        admin_ops = (f'<form method="post" action="/projects/{p.id}/primary">'
+                     f'<button class="btn" type="submit">设为主项目</button></form>')
+    body = (
+        f'<h2>{esc(p.name)} {" " + PRIMARY_BADGE if p.is_primary else ""}</h2>'
+        f'<p class="muted">代号 {esc(p.code)} · {"启用" if p.status == "active" else "已归档"}'
+        f' · 资料 {len(docs)} 篇 · 建于 {p.created_at.strftime("%Y-%m-%d") if p.created_at else ""}</p>'
+        f'{("<p class=muted style=font-size:12px>原资料位置：" + esc(p.source_path) + "（平台只读登记，不访问该路径）</p>") if p.source_path else ""}'
+        f'<div class="card"><h3>背景与目标</h3>'
+        f'<pre style="white-space:pre-wrap;word-break:break-word;margin:0">{esc(p.brief or "（未填写）")}</pre></div>'
+        f'<div class="card"><h3>纪律与约束</h3>'
+        f'<pre style="white-space:pre-wrap;word-break:break-word;margin:0">{esc(p.rules or "（未填写）")}</pre></div>'
+        f'{admin_ops}'
+        f'<div class="card"><h3>资料（{len(docs)}）</h3>{doc_html}</div>'
+        f'<div class="card"><h3>项目下的任务</h3>{task_box}</div>'
+    )
+    return HTMLResponse(render(p.name, body, me, active="/projects", unread=unread_count(db, me)))
+
+
+@app.post("/projects/{project_id}/primary")
+def set_primary_project(project_id: int, request: Request, db: Session = Depends(get_db)):
+    me = get_user_optional(request, db)
+    if not is_admin(me):
+        return RedirectResponse("/login", status_code=303)
+    p = db.query(Project).filter(Project.id == project_id).first()
+    if not p:
+        raise HTTPException(status_code=404, detail="项目不存在")
+    db.query(Project).update({Project.is_primary: False}, synchronize_session=False)
+    p.is_primary = True
+    p.updated_at = datetime.utcnow()
+    audit(db, me, "设为主项目", "project", p.id, f"{p.name}（{p.code}）", request)
+    db.commit()
+    return RedirectResponse("/projects", status_code=303)
+
+
+@app.post("/admin/projects/import")
+async def import_project(request: Request, db: Session = Depends(get_db)):
+    me = get_user_optional(request, db)
+    if not is_admin(me):
+        return RedirectResponse("/login", status_code=303)
+    form = await request.form()
+    up = form.get("file")
+    if up is None or not getattr(up, "filename", ""):
+        return RedirectResponse("/projects", status_code=303)
+    raw = await up.read()
+    if len(raw) > PROJECT_IMPORT_LIMIT:
+        raise HTTPException(status_code=413, detail="项目包超过 20MB")
+    try:
+        payload = json.loads(raw.decode("utf-8", errors="replace"))
+        if not isinstance(payload, dict):
+            raise ValueError("项目包必须是 JSON 对象")
+        p, n = import_project_payload(db, payload)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    audit(db, me, "导入项目包", "project", p.id, f"{p.name}：资料 {n} 篇", request)
+    db.commit()
+    return RedirectResponse(f"/projects?imported={p.name}&docs={n}", status_code=303)
 
 
 @app.exception_handler(404)

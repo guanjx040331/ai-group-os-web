@@ -13,6 +13,7 @@ AI Group OS 验收脚本（可对着本地或线上跑）
 依赖：pip install httpx
 """
 import argparse
+import json
 import re
 import sys
 import time
@@ -487,8 +488,89 @@ def main():
     admin.post(f"/tasks/{tid}/delete")
     check("超时扫描写进操作日志", "超时扫描" in admin.get("/admin/audit").text)
 
+    # ---------- v3.8 项目层 ----------
+    print("[16] 项目层（项目包导入 / 主项目 / 任务归属 / 项目提示注入）")
+    BADGE = 'vertical-align:middle">主项目'
+    r = admin.get("/projects")
+    check("项目页可访问", r.status_code == 200 and ("项目" in r.text), r.status_code)
+
+    def upload(payload, client=None):
+        c = client or admin
+        return c.post("/admin/projects/import",
+                      files={"file": ("pack.json",
+                                      json.dumps(payload, ensure_ascii=False).encode(),
+                                      "application/json")},
+                      follow_redirects=False)
+
+    pack_a = {
+        "project": {"code": "acc-main", "name": "验收主线项目",
+                    "brief": "这是验收用项目背景。", "rules": "纪律一：先写台账再返回数据。",
+                    "source_path": "/tmp/fake"},
+        "make_primary": True, "replace_docs": True,
+        "docs": [
+            {"title": "总控台说明", "category": "文档", "path": "a.md", "ext": "md", "size": 120,
+             "excerpt": "总控台正文占位。"},
+            {"title": "交易总结账本", "category": "台账", "path": "b.md", "ext": "md", "size": 200,
+             "excerpt": "一笔一条，净利等于毛利减佣金。"},
+            {"title": "行情数据", "category": "数据", "path": "c.csv", "ext": "csv", "size": 900,
+             "excerpt": ""},
+        ],
+    }
+    r = upload(pack_a)
+    check("导入项目包返回 303", r.status_code == 303, r.status_code)
+    r = admin.get("/projects")
+    check("项目出现在列表", "验收主线项目" in r.text)
+    check("主项目徽标出现", BADGE in r.text)
+    check("资料计数正确（3 篇）", "资料 3 篇" in r.text)
+    m = re.search(r'href="/projects/(\d+)"[^>]*>验收主线项目', r.text)
+    pid_a = int(m.group(1)) if m else 0
+    check("能解析出项目 id", pid_a > 0, pid_a)
+    r = admin.get(f"/projects/{pid_a}")
+    check("详情页含背景", "这是验收用项目背景" in r.text)
+    check("详情页含纪律", "先写台账再返回数据" in r.text)
+    check("详情页按类分组", "台账（1）" in r.text and "数据（1）" in r.text)
+    check("未收录正文的资料有说明", "只登记了位置" in r.text)
+
+    r = admin.post("/tasks/create", data={"title": "验收-主项目归属", "description": "验证默认挂主项目",
+                                          "priority": "1"})
+    loc = r.headers.get("location", "")
+    tid2 = int(re.search(r"/tasks/(\d+)", loc).group(1)) if "/tasks/" in loc else 0
+    r = admin.get(f"/tasks/{tid2}")
+    check("新任务默认挂主项目", "验收主线项目" in r.text and "· 主项目" in r.text, r.status_code)
+
+    pack_b = {"project": {"code": "acc-second", "name": "验收副项目", "brief": "副项目背景", "rules": ""},
+              "make_primary": False, "replace_docs": True, "docs": []}
+    upload(pack_b)
+    r = admin.get("/projects")
+    m = re.search(r'href="/projects/(\d+)"[^>]*>验收副项目', r.text)
+    pid_b = int(m.group(1)) if m else 0
+    r = admin.post(f"/projects/{pid_b}/primary", follow_redirects=False)
+    check("设为主项目返回 303", r.status_code == 303, r.status_code)
+    check("副项目已成为主项目", BADGE in admin.get(f"/projects/{pid_b}").text)
+    check("原主项目已摘掉徽标", BADGE not in admin.get(f"/projects/{pid_a}").text)
+    # 摘掉之后，没指定项目的任务应落到新主项目
+    r = admin.post("/tasks/create", data={"title": "验收-主项目切换后归属", "description": "x", "priority": "1"})
+    loc = r.headers.get("location", "")
+    tid3 = int(re.search(r"/tasks/(\d+)", loc).group(1)) if "/tasks/" in loc else 0
+    check("主项目切换后新任务跟新主项目", "验收副项目" in admin.get(f"/tasks/{tid3}").text)
+
+    r = upload({"project": {"code": ""}})
+    check("缺 code 返回 400", r.status_code == 400, r.status_code)
+    r = admin.post("/admin/projects/import",
+                   files={"file": ("bad.json", b"{not json", "application/json")}, follow_redirects=False)
+    check("非法 JSON 返回 400", r.status_code == 400, r.status_code)
+    anon = httpx.Client(base_url=base, timeout=30)
+    r = upload({"project": {"code": "x"}}, client=anon)
+    check("匿名导入被挡（303 跳登录）", r.status_code == 303, r.status_code)
+    r = httpx.get(base + "/projects", timeout=30, follow_redirects=False)
+    check("匿名访问项目页跳登录", r.status_code == 303, r.status_code)
+    check("导入写进操作日志", "导入项目包" in admin.get("/admin/audit").text)
+    check("设主项目写进操作日志", "设为主项目" in admin.get("/admin/audit").text)
+    admin.post(f"/tasks/{tid3}/delete")
+    admin.post(f"/tasks/{tid2}/delete")
+
     # ---------- 清理 ----------
-    print("[16] 清理与退出")
+    print("[17] 清理与退出")
     r = admin.post(f"/tasks/{task_id}/delete")
     check("删除任务成功", r.status_code == 303 and "ok=" in r.headers.get("location", ""), r.status_code)
     admin.post(f"/tasks/{rid}/delete")

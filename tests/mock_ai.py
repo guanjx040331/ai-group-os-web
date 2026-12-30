@@ -19,7 +19,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 LOCK = threading.Lock()
-STATE = {"active": 0, "max_seen": 0, "calls": 0}
+STATE = {"active": 0, "max_seen": 0, "calls": 0, "samples": []}
 DELAY = 0.6
 
 
@@ -58,6 +58,9 @@ class H(BaseHTTPRequestHandler):
         for m in body.get("messages", []):
             if m.get("role") == "user":
                 prompt = m.get("content") or ""
+        with LOCK:
+            STATE["samples"].append(prompt[:400])
+            del STATE["samples"][:-20]      # 滚动保留最近 20 条
         step = re.search(r"第\s*(\d+)\s*步：([^\n]+)", prompt)
         title = (step.group(2).strip() if step else "步骤")
         idx = step.group(1) if step else "?"

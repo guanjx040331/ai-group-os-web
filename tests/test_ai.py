@@ -121,6 +121,16 @@ def main():
     if args.mock_url:
         print("[D] 并发上限实测（3 个任务同时派发）")
         import json as _json
+        # v3.8：先建一个验收项目并设为主项目，用来验证"AI 每步都带项目背景"
+        pack = {"project": {"code": "acc-ai", "name": "AI注入验收项目",
+                            "brief": "这段项目背景只用于验证提示词注入。",
+                            "rules": "纪律：所有数字必须来自脚本输出。"},
+                "make_primary": True, "replace_docs": True, "docs": []}
+        r = c.post("/admin/projects/import",
+                   files={"file": ("p.json", _json.dumps(pack, ensure_ascii=False).encode(),
+                                   "application/json")},
+                   follow_redirects=False)
+        check("验收项目导入并设为主项目", r.status_code == 303, r.status_code)
         stats0 = _json.loads(httpx.get(args.mock_url.rstrip("/") + "/stats", timeout=10).text)
         tids = []
         for i in range(3):
@@ -139,6 +149,10 @@ def main():
         stats = _json.loads(httpx.get(args.mock_url.rstrip("/") + "/stats", timeout=10).text)
         check("调用次数增加 15（3×5）", stats["calls"] - stats0["calls"] == 15, stats["calls"] - stats0["calls"])
         check("同时调用数始终 ≤ 2（上限生效）", stats["max_seen"] <= 2, stats["max_seen"])
+        # v3.8：提示词真带上了项目背景（不是只写在页面上）
+        samples = stats.get("samples") or []
+        hit = sum(1 for s in samples if "AI注入验收项目" in s)
+        check("AI 提示词带主项目背景", hit >= 5, f"{hit}/{len(samples)} 条命中")
         for t in tids:
             c.post(f"/tasks/{t}/delete")
 
