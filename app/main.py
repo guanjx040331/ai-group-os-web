@@ -30,6 +30,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ai as ai_engine
 
 # --------------------------------------------------------------------------- 配置
+APP_VERSION = "v3.2"
 LEGACY_DEFAULT_SECRET = "your-secret-key-here-change-in-production"
 DEFAULT_ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "admin123")
 
@@ -178,6 +179,8 @@ class SubTask(Base):
     # v3 新增：失败留痕与重试计数
     error_message = Column(Text, nullable=True)
     started_at = Column(DateTime, nullable=True)
+    # v3.2：实际执行的引擎（可能因回退与员工默认引擎不同），便于事后核对
+    provider = Column(String, nullable=True)
     retry_count = Column(Integer, default=0)
     completed_at = Column(DateTime, nullable=True)
     failed_at = Column(DateTime, nullable=True)
@@ -463,6 +466,7 @@ REQUIRED_COLUMNS = {
     "subtasks": [
         ("error_message", "TEXT"),
         ("started_at", "DATETIME"),
+        ("provider", "TEXT"),
         ("retry_count", "INTEGER DEFAULT 0"),
         ("completed_at", "DATETIME"),
         ("failed_at", "DATETIME"),
@@ -620,11 +624,17 @@ async def home(request: Request, db: Session = Depends(get_db)):
 
 @app.get("/healthz")
 async def healthz(db: Session = Depends(get_db)):
+    """部署自检入口：不用登录就能看清"密钥/持久盘/版本"三件事到底生效没有。"""
+    db_path = os.path.abspath(SQLITE_PATH) if (IS_SQLITE and SQLITE_PATH) else ""
     return {
         "ok": True,
+        "version": APP_VERSION,
         "time": datetime.utcnow().isoformat(),
         "db": "sqlite" if IS_SQLITE else "external",
+        "db_path": db_path or ("memory" if IS_SQLITE else "(external)"),
+        "persistent": bool(db_path and db_path.startswith("/data")),
         "secret_source": "env" if SECRET_SOURCE == "env" else "generated",
+        "users": db.query(User).count(),
         "tasks": db.query(Task).count(),
         "subtasks": db.query(SubTask).count(),
     }
@@ -980,9 +990,12 @@ async def task_detail(request: Request, task_id: int, db: Session = Depends(get_
         color = SUBTASK_STATUS_COLOR.get(s.status, "#95a5a6")
         text = SUBTASK_STATUS_TEXT.get(s.status, s.status)
         agent_name = s.agent.name if s.agent else "未分配"
-        prov = (s.agent.provider if s.agent and s.agent.provider else "")
-        if prov:
-            agent_name += " · " + ai_engine.SPECS.get(prov, {}).get("display", prov)
+        planned = (s.agent.provider if s.agent and s.agent.provider else "")
+        actual = s.provider or planned
+        if actual:
+            agent_name += " · " + ai_engine.SPECS.get(actual, {}).get("display", actual)
+            if planned and s.provider and s.provider != planned:
+                agent_name += "（回退，原定 " + ai_engine.SPECS.get(planned, {}).get("display", planned) + "）"
         retry_txt = f'　·　已重试 {s.retry_count} 次' if s.retry_count else ""
         time_txt = ""
         if s.status == "completed" and s.completed_at:
@@ -1158,84 +1171,13 @@ def pipeline_targets(db: Session, task: Task):
 
 
 def pipeline_blockers(db: Session, task: Task):
-    """哪些引擎还没配密钥 —— 有任何一个没配就不自动跑，避免半自动的半成品。"""
-    blockers = []
-    for sub, agent, provider in pipeline_targets(db, task):
-        if sub.status == "completed":
-            continue
-        if not ai_engine.configured(provider):
-            label = f"{agent.name if agent else '未分配'}→{provider}"
-            if label not in blockers:
-                blockers.append(label)
-    return blockers
-
-
-async def run_ai_pipeline(task_id: int):
-    """
-    后台按顺序真实调用 AI。
-
-    稳定性约束（吃过亏）：
-    - 每步用短事务 + 按主键批量 UPDATE，不长期持有 ORM 对象（任务被重置/删除时不会 StaleDataError）；
-    - 整段包在 try/except 里：后台出错只写日志，绝不把异常抛回那个 HTTP 请求。
-    """
-    db = SessionLocal()
-    try:
-        task = db.query(Task).filter(Task.id == task_id).first()
-        if not task:
-            return
-        creator_id = task.created_by
-        order = [(x.id, x.title) for x in _subtask_sequence(db, task_id)]
-        prev = []
-        for sub_id, sub_title in order:
-            cur = db.query(SubTask).filter(SubTask.id == sub_id).first()
-            if cur is None:                      # 已被重置/删除
-                return
-            if cur.status == "completed":
-                prev.append((sub_title, cur.result or ""))
-                continue
-            agent = db.query(Agent).filter(Agent.id == cur.assigned_to).first() if cur.assigned_to else None
-            provider = (agent.provider if agent and agent.provider else None) or "deepseek"
-            display = ai_engine.SPECS.get(provider, {}).get("display", provider)
-            task_title, task_desc = task.title, task.description
-
-            db.query(SubTask).filter(SubTask.id == sub_id).update(
-                {SubTask.status: "in_progress", SubTask.started_at: datetime.utcnow()},
-                synchronize_session=False)
-            log_message(db, "AI 呼叫", f"「{sub_title}」交给 {display} 执行。", _user(db, creator_id), task_id, sub_id)
-            db.commit()
-
-            prompt = _ai_prompt_raw(task_title, task_desc, sub_title, prev)
-            try:
-                text = await ai_engine.chat(provider, prompt)
-            except Exception as e:                # AIError 与意外异常一视同仁：留痕、停住
-                msg = (str(e) if isinstance(e, ai_engine.AIError) else f"{type(e).__name__}: {e}")[:1000]
-                db.query(SubTask).filter(SubTask.id == sub_id).update(
-                    {SubTask.status: "failed", SubTask.failed_at: datetime.utcnow(),
-                     SubTask.error_message: msg}, synchronize_session=False)
-                log_message(db, "AI 失败", f"「{sub_title}」调用 {display} 失败：{msg}",
-                            _user(db, creator_id), task_id, sub_id)
-                db.commit()
-                return
-
-            db.query(SubTask).filter(SubTask.id == sub_id).update(
-                {SubTask.status: "completed", SubTask.completed_at: datetime.utcnow(),
-                 SubTask.result: text, SubTask.error_message: None}, synchronize_session=False)
-            log_message(db, "AI 产出", f"「{sub_title}」由 {display} 完成，产出 {len(text)} 字。",
-                        _user(db, creator_id), task_id, sub_id)
-            db.commit()
-            prev.append((sub_title, text))
-
-        task = db.query(Task).filter(Task.id == task_id).first()
-        if task:
-            _maybe_complete_task(db, task, _user(db, creator_id))
-    except Exception as e:                        # 兜底：后台任何异常不得影响请求
-        print(f"⚠️  AI 流水线异常（task={task_id}）：{type(e).__name__}: {e}", file=sys.stderr)
-    finally:
-        db.close()
-
-
-def _user(db: Session, user_id):
-    return db.query(User).filter(User.id == user_id).first() if user_id else None
+    """只有"一家都没配"才算拦；配置不全交由回退处理，并在流水里说明换成了谁。"""
+    pending = [x for x in _subtask_sequence(db, task.id) if x.status != "completed"]
+    if not pending:
+        return []
+    if ai_engine.any_configured():
+        return []
+    return ["全部 AI 引擎都未配置（" + " / ".join(ai_engine.SPECS[n]["key_env"] for n in ai_engine.SPECS) + "）"]
 
 
 def _ai_prompt_raw(task_title: str, task_desc: str, sub_title: str, prev: list) -> str:

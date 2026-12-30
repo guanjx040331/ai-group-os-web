@@ -87,6 +87,9 @@ SPECS = {
     },
 }
 
+# 回退顺序：指定引擎没配密钥时，按这个顺序找第一个能用的，绝不静默换人（会记流水）
+FALLBACK_ORDER = ["deepseek", "kimi", "doubao", "qwen", "openai", "claude", "gemini", "wenxin"]
+
 ROLE_DEFAULT_PROVIDER = {
     "product_manager": "kimi",
     "architect": "deepseek",
@@ -124,6 +127,20 @@ def configured(name: str) -> bool:
         return bool(api_key(name))
     except AIError:
         return False
+
+
+def pick(preferred: str) -> tuple:
+    """返回 (实际使用的引擎, 是否发生回退)。全都没配则返回 (None, False)。"""
+    if preferred and configured(preferred):
+        return preferred, False
+    for cand in FALLBACK_ORDER:
+        if configured(cand):
+            return cand, True
+    return None, False
+
+
+def any_configured() -> list:
+    return [n for n in SPECS if configured(n)]
 
 
 def status_of(name: str) -> dict:
