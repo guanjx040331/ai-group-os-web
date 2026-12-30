@@ -200,7 +200,7 @@ async def home(request: Request, db: Session = Depends(get_db)):
     except:
         welcome_html = '<a href="/login" class="btn">立即登录</a>'
     
-    return f"""
+    return """
 
     
     <!DOCTYPE html>
@@ -232,7 +232,7 @@ async def home(request: Request, db: Session = Depends(get_db)):
                 <div class="feature">💬 消息通知系统 - 及时了解任务进展</div>
             </div>
             
-            {welcome_html}
+            <a href="/login" class="btn">立即登录</a>
 
         </div>
     </body>
