@@ -34,7 +34,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ai as ai_engine
 
 # --------------------------------------------------------------------------- 配置
-APP_VERSION = "v3.5"
+APP_VERSION = "v3.6"
 
 # ---- 派发并发上限：防"点十下发四十次调用"把预算烧穿 ----
 # 同时最多跑几个任务；多出来的排队等前面跑完（不是拒绝，也不是静默丢弃）
@@ -445,7 +445,7 @@ def audit(db: Session, actor: Optional[User], action: str, target_type: str = ""
 MSG_GROUPS = [
     ("", "全部", ()),
     ("ai", "AI 执行", ("AI 呼叫", "AI 产出", "AI 失败", "AI 待配置", "AI 补跑", "AI 测试")),
-    ("task", "任务", ("任务创建", "任务派发", "任务完成", "任务重置", "任务删除")),
+    ("task", "任务", ("任务创建", "任务派发", "任务完成", "任务重置", "任务删除", "任务状态")),
     ("step", "步骤", ("子任务开始", "子任务完成", "子任务失败", "子任务重试")),
     ("secure", "账号与安全", ("账号注册", "安全", "安全告警", "引擎绑定")),
 ]
@@ -544,6 +544,45 @@ BASE_CSS = """
     .empty { text-align: center; color: #999; padding: 50px 20px; background: #fff; border-radius: 15px; }
     .pager { display: flex; gap: 10px; justify-content: center; margin-top: 18px; }
     @media (max-width: 520px) { .header h1 { font-size: 1.25em; } .container { padding: 0 12px; } }
+    /* ---- v3.6 看板 ---- */
+    .board { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 14px; align-items: start; }
+    .board-col { background: #eef1f6; border-radius: 14px; padding: 12px; }
+    .board-col h3 { font-size: 1em; color: #2c3e50; margin-bottom: 10px; display: flex; justify-content: space-between; align-items: center; }
+    .board-col h3 span { color: #8592a6; font-weight: 500; font-size: .9em; }
+    .board-card { background: #fff; border-radius: 11px; padding: 13px; margin-bottom: 10px; box-shadow: 0 1px 4px rgba(0,0,0,.06); }
+    .board-card a.t { color: #2c3e50; font-weight: 600; display: block; margin-bottom: 7px; line-height: 1.45; }
+    .board-card .tiny { color: #93a0b4; font-size: .82em; }
+    /* ---- v3.6 统计 ---- */
+    .bar-row { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; font-size: .92em; }
+    .bar-row .lbl { width: 96px; color: #667085; flex: none; }
+    .bar-row .track { flex: 1; height: 12px; background: #eef1f6; border-radius: 6px; overflow: hidden; }
+    .bar-row .track i { display: block; height: 100%; background: linear-gradient(90deg,#667eea,#2ecc71); }
+    .bar-row .num { width: 62px; text-align: right; color: #2c3e50; flex: none; }
+    table.simple { width: 100%; border-collapse: collapse; font-size: .93em; }
+    table.simple th, table.simple td { padding: 9px 6px; border-bottom: 1px solid #eef1f6; text-align: left; }
+    table.simple th { color: #8592a6; font-weight: 600; }
+    /* ---- v3.6 深色模式：跟随系统，不改任何既有配色变量 ---- */
+    @media (prefers-color-scheme: dark) {
+      body { background: #12151b; color: #dde2ec; }
+      .header { background: #1a1e27; box-shadow: 0 2px 10px rgba(0,0,0,.4); }
+      .header h1, .card h2, .card h3, .list-item h3, .subtask h4, .stat b, .board-col h3,
+      table.simple td, .bar-row .num { color: #e6eaf2; }
+      .nav { background: #0d1015; }
+      .card, .list-item, .empty, .board-card { background: #1a1f28; box-shadow: 0 2px 10px rgba(0,0,0,.35); }
+      .subtask, .stat, .board-col { background: #232a35; }
+      .subtask .result { background: #12151b; border-color: #36404f; color: #c7cede; }
+      .progress { background: #2b3341; }
+      .muted, .meta, .board-card .tiny, .audit-row .when, table.simple th, .bar-row .lbl { color: #97a1b4; }
+      .board-card a.t { color: #dbe2ee; }
+      input, textarea, select { background: #232a35; color: #e6eaf2; border-color: #36404f; }
+      .btn-ghost { background: #262e3a; color: #cfd7e6; }
+      .audit-row { border-bottom-color: #2a323e; }
+      .flash.ok { background: #16301f; color: #8fe0ab; }
+      .flash.err { background: #33191a; color: #f5a9a2; }
+      .warn { background: #2f2712; color: #ecc878; }
+      .bar-row .track { background: #2b3341; }
+      table.simple th, table.simple td { border-bottom-color: #2a323e; }
+    }
 """
 
 PAGE_SHELL = """<!DOCTYPE html>
@@ -567,7 +606,8 @@ __BODY__
 </body>
 </html>"""
 
-NAV_ITEMS = [("/", "首页"), ("/agents", "AI 员工"), ("/tasks", "任务"), ("/messages", "消息")]
+NAV_ITEMS = [("/", "首页"), ("/agents", "AI 员工"), ("/tasks", "任务"),
+             ("/board", "看板"), ("/stats", "统计"), ("/messages", "消息")]
 
 
 def render(title: str, body: str, user: Optional[User] = None, notice: str = "", active: str = "",
@@ -1958,6 +1998,205 @@ async def export_tasks_csv(request: Request, db: Session = Depends(get_db)):
     fname = f"aigos-tasks-{datetime.utcnow().strftime('%Y%m%d-%H%M%S')}.csv"
     return StreamingResponse(io.BytesIO(data), media_type="text/csv; charset=utf-8",
                              headers={"Content-Disposition": f'attachment; filename="{fname}"'})
+
+
+# --------------------------------------------------------------------------- 看板（v3.6）
+BOARD_COLS = [("pending", "待处理", "#f39c12"),
+              ("dispatched", "已派发", "#3498db"),
+              ("completed", "已完成", "#27ae60")]
+
+
+@app.get("/board", response_class=HTMLResponse)
+async def board_page(request: Request, db: Session = Depends(get_db)):
+    """三列视图。手机上没有拖拽（误触代价太大），每张卡给一个显式按钮。"""
+    user = get_user_optional(request, db)
+    if not user:
+        return goto_login()
+    q = db.query(Task) if is_admin(user) else db.query(Task).filter(Task.created_by == user.id)
+    tasks = q.order_by(Task.priority.desc(), Task.created_at.desc()).limit(200).all()
+
+    buckets = {k: [] for k, _l, _c in BOARD_COLS}
+    for t in tasks:
+        if t.status in buckets:
+            buckets[t.status].append(t)
+
+    cols_html = ""
+    for key, label, color in BOARD_COLS:
+        items = buckets[key]
+        cards = ""
+        for t in items[:40]:
+            subs = db.query(SubTask).filter(SubTask.task_id == t.id).all()
+            done = sum(1 for s in subs if s.status == "completed")
+            fail = sum(1 for s in subs if s.status == "failed")
+            pct = int(done / len(subs) * 100) if subs else 0
+            chips = f'<span class="badge" style="background:#e74c3c">失败 {fail}</span> ' if fail else ""
+            btn = ""
+            if key == "completed":
+                btn = (f'<form method="post" action="/tasks/{t.id}/status" style="margin:6px 0 0">'
+                       f'<input type="hidden" name="status" value="pending">'
+                       f'<button class="btn btn-ghost btn-sm" type="submit">重新打开</button></form>')
+            elif not subs or done == len(subs):
+                btn = (f'<form method="post" action="/tasks/{t.id}/status" style="margin:6px 0 0">'
+                       f'<input type="hidden" name="status" value="completed">'
+                       f'<button class="btn btn-green btn-sm" type="submit">标记完成</button></form>')
+            cards += f"""
+            <div class="board-card">
+              <a class="t" href="/tasks/{t.id}">{esc(t.title)}</a>
+              <div class="progress" style="margin:6px 0 6px"><i style="width:{pct}%"></i></div>
+              <div class="tiny">{chips}子任务 {done}/{len(subs)} · {'⭐' * (t.priority or 1)} · {t.created_at.strftime('%m-%d %H:%M')}</div>
+              {btn}
+            </div>
+            """
+        if not cards:
+            cards = '<p class="tiny" style="padding:10px 2px">这一列是空的</p>'
+        cols_html += (f'<div class="board-col"><h3>{label}<span>{len(items)}</span></h3>'
+                      f'{cards}</div>')
+
+    body = f"""
+    <div class="row" style="margin-bottom:14px">
+      <h2 style="color:#2c3e50">任务看板（{len(tasks)}）</h2>
+      <a href="/tasks" class="btn btn-ghost btn-sm">列表视图</a>
+    </div>
+    <p class="muted" style="margin-bottom:14px">「已派发」= 子任务已生成。点卡片标题进详情，子任务状态在那里改。</p>
+    <div class="board">{cols_html}</div>
+    """
+    return render("看板", body, user, notice_from(request), "/board",
+                  unread=unread_count(db, user))
+
+
+@app.post("/tasks/{task_id}/status")
+async def set_task_status(task_id: int, request: Request, db: Session = Depends(get_db)):
+    """任务级状态切换。只允许 pending ⇄ completed；派发态由派发动作自己写入。"""
+    user = get_user_optional(request, db)
+    if not user:
+        return goto_login()
+    task = db.query(Task).filter(Task.id == task_id).first()
+    if not task:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    if not can_access(user, task):
+        return RedirectResponse(url="/board?err=无权操作该任务", status_code=303)
+    form = await request.form()
+    want = (form.get("status") or "").strip()
+    if want not in ("pending", "completed"):
+        return RedirectResponse(url="/board?err=只能切到待处理或已完成", status_code=303)
+    if want == "completed":
+        subs = db.query(SubTask).filter(SubTask.task_id == task_id).all()
+        undone = [s for s in subs if s.status != "completed"]
+        if undone:
+            return RedirectResponse(
+                url=f"/board?err=还有 {len(undone)} 个子任务没完成，先跑完再标完成", status_code=303)
+        task.status = "completed"
+        task.completed_at = datetime.utcnow()
+    else:
+        task.status = "pending"
+        task.completed_at = None
+    log_message(db, "任务状态", f"任务「{task.title}」被 {user.username} 标为「{TASK_STATUS_TEXT[want]}」。",
+                user, task_id)
+    audit(db, user, "改任务状态", "task", task_id, TASK_STATUS_TEXT[want], request)
+    db.commit()
+    return RedirectResponse(url=f"/board?ok=已标为{TASK_STATUS_TEXT[want]}", status_code=303)
+
+
+# --------------------------------------------------------------------------- 统计（v3.6）
+@app.get("/stats", response_class=HTMLResponse)
+async def stats_page(request: Request, db: Session = Depends(get_db)):
+    user = get_user_optional(request, db)
+    if not user:
+        return goto_login()
+    tq = db.query(Task) if is_admin(user) else db.query(Task).filter(Task.created_by == user.id)
+    tasks = tq.order_by(Task.id).all()
+    total = len(tasks)
+    by_status = {k: sum(1 for t in tasks if t.status == k) for k, _l, _c in BOARD_COLS}
+
+    ids = [t.id for t in tasks]
+    subs = db.query(SubTask).filter(SubTask.task_id.in_(ids)).all() if ids else []
+    sub_done = sum(1 for s in subs if s.status == "completed")
+    sub_fail = sum(1 for s in subs if s.status == "failed")
+    sub_run = sum(1 for s in subs if s.status == "in_progress")
+    retry_total = sum(int(s.retry_count or 0) for s in subs)
+    ai_calls = sum(1 for s in subs if s.provider)      # 真正调用过引擎的步骤数
+    ai_fail_msgs = 0
+    if ids:
+        ai_fail_msgs = db.query(Message).filter(Message.message_type == "AI 失败",
+                                                Message.task_id.in_(ids)).count()
+
+    # 平均耗时：只算已完成且两头都有时间的任务
+    spans = [(t.completed_at - t.created_at).total_seconds() for t in tasks
+             if t.status == "completed" and t.completed_at and t.created_at]
+    avg_secs = int(sum(spans) / len(spans)) if spans else 0
+    if avg_secs >= 3600:
+        avg_text = f"{avg_secs // 3600} 小时 {(avg_secs % 3600) // 60} 分"
+    elif avg_secs >= 60:
+        avg_text = f"{avg_secs // 60} 分 {avg_secs % 60} 秒"
+    else:
+        avg_text = f"{avg_secs} 秒" if spans else "-"
+    rate = f"{int(by_status['completed'] / total * 100)}%" if total else "0%"
+
+    # 按引擎：谁跑了多少步、失败几步
+    eng = {}
+    for s in subs:
+        name = s.provider or "（未调用）"
+        row = eng.setdefault(name, {"steps": 0, "failed": 0})
+        row["steps"] += 1
+        if s.status == "failed":
+            row["failed"] += 1
+    eng_rows = ""
+    for name, row in sorted(eng.items(), key=lambda kv: -kv[1]["steps"]):
+        display = ai_engine.SPECS.get(name, {}).get("display", name)
+        eng_rows += (f"<tr><td>{esc(display)}</td><td>{row['steps']}</td>"
+                     f"<td>{row['failed']}</td></tr>")
+    if not eng_rows:
+        eng_rows = '<tr><td colspan="3" class="muted">还没有子任务</td></tr>'
+
+    # 近 7 天新建任务数
+    today = datetime.utcnow().date()
+    days = [(today - timedelta(days=i)) for i in range(6, -1, -1)]
+    daily = {d: 0 for d in days}
+    for t in tasks:
+        if t.created_at and t.created_at.date() in daily:
+            daily[t.created_at.date()] += 1
+    peak = max(daily.values()) or 1
+    day_rows = ""
+    for d in days:
+        n = daily[d]
+        width = int(n / peak * 100)
+        day_rows += (f'<div class="bar-row"><span class="lbl">{d.strftime("%m-%d")}</span>'
+                     f'<span class="track"><i style="width:{width}%"></i></span>'
+                     f'<span class="num">{n}</span></div>')
+
+    body = f"""
+    <div class="row" style="margin-bottom:14px">
+      <h2 style="color:#2c3e50">统计（{"全部用户" if is_admin(user) else "仅你自己"}）</h2>
+      <a href="/export/tasks.csv" class="btn btn-ghost btn-sm">导出 CSV</a>
+    </div>
+    <div class="grid">
+      <div class="stat"><b>{total}</b><span>任务总数</span></div>
+      <div class="stat" style="border-left-color:#27ae60"><b>{by_status['completed']}</b><span>已完成</span></div>
+      <div class="stat" style="border-left-color:#3498db"><b>{by_status['dispatched']}</b><span>已派发</span></div>
+      <div class="stat" style="border-left-color:#f39c12"><b>{by_status['pending']}</b><span>待处理</span></div>
+      <div class="stat" style="border-left-color:#9b59b6"><b>{rate}</b><span>完成率</span></div>
+      <div class="stat" style="border-left-color:#16a085"><b>{avg_text}</b><span>平均耗时（建单→完成）</span></div>
+    </div>
+    <div class="grid">
+      <div class="stat"><b>{len(subs)}</b><span>子任务总数</span></div>
+      <div class="stat" style="border-left-color:#27ae60"><b>{sub_done}</b><span>步骤完成</span></div>
+      <div class="stat" style="border-left-color:#e74c3c"><b>{sub_fail}</b><span>步骤失败</span></div>
+      <div class="stat" style="border-left-color:#3498db"><b>{sub_run}</b><span>正在执行</span></div>
+      <div class="stat" style="border-left-color:#8e44ad"><b>{ai_calls}</b><span>AI 实际调用</span></div>
+      <div class="stat" style="border-left-color:#e67e22"><b>{retry_total}</b><span>重试次数</span></div>
+    </div>
+    <div class="card">
+      <h3>按引擎分布</h3>
+      <p class="muted" style="margin-bottom:10px">「AI 失败流水 {ai_fail_msgs} 条」= 消息表里 AI 失败记录数（含重试尝试）。</p>
+      <table class="simple"><tr><th>引擎</th><th>步骤数</th><th>失败</th></tr>{eng_rows}</table>
+    </div>
+    <div class="card">
+      <h3>近 7 天新建任务</h3>
+      {day_rows}
+    </div>
+    """
+    return render("统计", body, user, notice_from(request), "/stats",
+                  unread=unread_count(db, user))
 
 
 # --------------------------------------------------------------------------- 用户管理（v3.1）

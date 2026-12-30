@@ -394,6 +394,61 @@ def main():
     r = admin.get("/admin/audit?action=导出")
     check("导出动作被写进审计", r.status_code == 200 and "导出" in r.text, r.status_code)
 
+    print("[15e] v3.6 看板")
+    r = admin.get("/board")
+    check("看板 200", r.status_code == 200, r.status_code)
+    check("看板有 待处理/已派发/已完成 三列", all(k in r.text for k in ["待处理", "已派发", "已完成"]))
+    check("看板能给回列表视图", 'href="/tasks"' in r.text)
+    r = anon.get("/board")
+    check("匿名看板跳登录", r.status_code == 303 and "/login" in r.headers.get("location", ""))
+
+    print("[15f] v3.6 任务状态切换")
+    r = admin.post("/tasks/create", data={"title": "看板状态验收", "description": "只用于状态切换断言", "priority": "2"})
+    loc = r.headers.get("location", "")
+    mm = re.search(r"/tasks/(\d+)", loc)
+    bid = int(mm.group(1)) if mm else 0
+    check("建了一张空任务", bid > 0, loc)
+    r = member.post(f"/tasks/{bid}/status", data={"status": "completed"})
+    check("成员不能改别人的任务状态", r.status_code == 303 and "err=" in r.headers.get("location", ""),
+          r.headers.get("location"))
+    r = admin.post(f"/tasks/{bid}/status", data={"status": "completed"})
+    check("没有子任务的任务可直接标完成", r.status_code == 303 and "ok=" in r.headers.get("location", ""),
+          r.headers.get("location"))
+    r = admin.get(f"/tasks/{bid}")
+    check("详情页状态变为已完成", "已完成" in r.text)
+    r = admin.post(f"/tasks/{bid}/status", data={"status": "pending"})
+    check("可以重新打开", r.status_code == 303 and "ok=" in r.headers.get("location", ""),
+          r.headers.get("location"))
+    r = admin.post(f"/tasks/{bid}/status", data={"status": "nonsense"})
+    check("非法状态被拒", r.status_code == 303 and "err=" in r.headers.get("location", ""),
+          r.headers.get("location"))
+    admin.post(f"/tasks/{bid}/delete")
+
+    r = admin.post("/tasks/create", data={"title": "看板未完成验收", "description": "派发但不跑", "priority": "1"})
+    mm = re.search(r"/tasks/(\d+)", r.headers.get("location", ""))
+    bid2 = int(mm.group(1)) if mm else 0
+    admin.post(f"/tasks/{bid2}/dispatch")
+    r = admin.post(f"/tasks/{bid2}/status", data={"status": "completed"})
+    check("有未完成子任务时拒绝标完成", r.status_code == 303 and "err=" in r.headers.get("location", ""),
+          r.headers.get("location"))
+    admin.post(f"/tasks/{bid2}/delete")
+    check("状态切换写进操作日志", "改任务状态" in admin.get("/admin/audit").text)
+
+    print("[15g] v3.6 统计")
+    r = admin.get("/stats")
+    check("统计页 200", r.status_code == 200, r.status_code)
+    check("统计含关键指标",
+          all(k in r.text for k in ["任务总数", "完成率", "平均耗时", "AI 实际调用", "重试次数"]))
+    check("管理员看的是全部用户口径", "全部用户" in r.text)
+    check("统计页有按引擎分布表", "按引擎分布" in r.text)
+    check("统计页有近 7 天趋势", "近 7 天新建任务" in r.text)
+    r = member.get("/stats")
+    check("成员只看到自己的统计", r.status_code == 200 and "仅你自己" in r.text, r.status_code)
+    r = anon.get("/stats")
+    check("匿名统计跳登录", r.status_code == 303 and "/login" in r.headers.get("location", ""))
+    r = admin.get("/tasks")
+    check("导航里有看板与统计入口", 'href="/board"' in r.text and 'href="/stats"' in r.text)
+
     # ---------- 清理 ----------
     print("[16] 清理与退出")
     r = admin.post(f"/tasks/{task_id}/delete")
