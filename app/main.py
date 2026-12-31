@@ -24,6 +24,16 @@ import json
 import os
 import secrets
 import time
+
+# v3.22：服务器时区是 UTC，但页面直接 strftime 显示库里存的时间，
+# 结果「今天 06:58 建的任务」显示成「2026-12-31 22:58」，用户按显示时间对不上任何东西。
+# 统一把进程时区设成北京，存储与显示就一致了，不用去改几十个格式化点。
+# now_bj() 用的是显式 +8 的时区对象，不受这里影响。
+try:
+    os.environ["TZ"] = "Asia/Shanghai"
+    time.tzset()
+except Exception:
+    pass
 from zoneinfo import ZoneInfo
 import sys
 from urllib.parse import quote as url_quote
@@ -37,7 +47,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ai as ai_engine
 
 # --------------------------------------------------------------------------- 配置
-APP_VERSION = "v3.21"
+APP_VERSION = "v3.22"
 
 # ---- 派发并发上限：防"点十下发四十次调用"把预算烧穿 ----
 # 同时最多跑几个任务；多出来的排队等前面跑完（不是拒绝，也不是静默丢弃）
