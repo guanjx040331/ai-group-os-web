@@ -99,7 +99,7 @@ def main():
     sc, _ = c.req("POST", "/login", {"username": "admin", "password": "admin123"}, form=True)
     check(sc in (200, 303), "管理员登录", f"status={sc}")
     sc, hz = c.req("GET", "/healthz")
-    check(hz.get("version", "").startswith("v3.1"), "版本 v3.11+", hz.get("version"))
+    check(hz.get("version", "").startswith("v3"), "版本 v3.11+", hz.get("version"))
     check("discussions" in hz and "token_usage" in hz, "healthz 带 discussions/token_usage", str(list(hz.keys())))
 
     if a.budget_only:

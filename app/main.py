@@ -37,7 +37,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ai as ai_engine
 
 # --------------------------------------------------------------------------- 配置
-APP_VERSION = "v3.19"
+APP_VERSION = "v3.20"
 
 # ---- 派发并发上限：防"点十下发四十次调用"把预算烧穿 ----
 # 同时最多跑几个任务；多出来的排队等前面跑完（不是拒绝，也不是静默丢弃）
@@ -4905,9 +4905,31 @@ def project_detail(project_id: int, request: Request, db: Session = Depends(get_
               .order_by(Task.id.desc()).limit(20).all()):
         task_rows += (f'<tr><td>#{t.id}</td><td><a href="/tasks/{t.id}">{esc(t.title)}</a></td>'
                       f'<td>{esc(TASK_STATUS_TEXT.get(t.status, t.status))}</td>'
-                      f'<td class="muted">{t.created_at.strftime("%m-%d %H:%M") if t.created_at else ""}</td></tr>')
-    task_box = (f'<table><tr><th>#</th><th>任务</th><th>状态</th><th>建单</th></tr>{task_rows}</table>'
+                      f'<td class="muted">{t.created_at.strftime("%m-%d %H:%M") if t.created_at else ""}</td>'
+                      f'<td>{"✅ 有" if (t.result or "").strip() else "—"}</td></tr>')
+    task_box = (f'<table><tr><th>#</th><th>任务</th><th>状态</th><th>建单</th><th>产出</th></tr>{task_rows}</table>'
                 if task_rows else '<p class="muted">这个项目下还没有任务。</p>')
+
+    # v3.20：任务产物落在项目里 —— 已完成任务的最终产出在这里汇总，不用一个个点进去找
+    done_tasks = (db.query(Task).filter(Task.project_id == p.id, Task.status == "completed")
+                  .order_by(Task.id.desc()).limit(10).all())
+    if done_tasks:
+        out = ""
+        for t in done_tasks:
+            stamp = t.completed_at.strftime("%m-%d %H:%M") if t.completed_at else ""
+            body_txt = (t.result or "").strip()
+            preview = body_txt[:300] + ("…" if len(body_txt) > 300 else "") if body_txt else "（这单没有留存汇总正文）"
+            out += (f'<details style="margin:8px 0;padding:8px 10px;border-left:2px solid #27ae60">'
+                    f'<summary style="cursor:pointer"><b>{esc(t.title)}</b> '
+                    f'<span class="muted">· {stamp} · <a href="/tasks/{t.id}">看完整产出</a></span></summary>'
+                    f'<pre style="white-space:pre-wrap;word-break:break-word;margin:8px 0 0;'
+                    f'max-height:340px;overflow:auto">{esc(preview)}</pre></details>')
+        result_box = (f'<div class="card"><h3>项目成果（{len(done_tasks)} 个已完成任务）</h3>'
+                      f'<p class="muted">任务最终产出直接归档在项目里，按完成时间倒序。'
+                      f'项目归档时这些还会沉淀成「项目记忆」。</p>{out}</div>')
+    else:
+        result_box = ('<div class="card"><h3>项目成果</h3>'
+                      '<p class="muted">这个项目还没有已完成的任务。任务跑完后，最终产出会自动出现在这里。</p></div>')
     admin_ops = ""
     if is_admin(me) and not p.is_primary:
         admin_ops = (f'<form method="post" action="/projects/{p.id}/primary" style="display:inline">'
@@ -4947,6 +4969,7 @@ def project_detail(project_id: int, request: Request, db: Session = Depends(get_
         f'{exp_box}'
         f'<div class="card"><h3>资料（{len(docs)}）</h3>{doc_html}</div>'
         f'<div class="card"><h3>项目下的任务</h3>{task_box}</div>'
+        f'{result_box}'
         f'<div class="card"><h3>例程（{len(rs)}）</h3>{rt_box}</div>'
     )
     return HTMLResponse(render(p.name, body, me, active="/projects", unread=unread_count(db, me)))
