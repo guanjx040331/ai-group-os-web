@@ -7,12 +7,17 @@ AI 引擎适配层（v3.4）
 - 每家一个适配函数，统一抛 AIError，错误信息直接面向人（"未配置 DEEPSEEK_API_KEY"）。
 - 支持 AI_BASE_URL_OVERRIDE 与 <NAME>_BASE_URL，用于本地 mock 验收与代理转发。
 """
+import asyncio
 import os
 from typing import Optional
 
 import httpx
 
 AI_TIMEOUT = 60.0
+# v3.14：429/5xx 自动退避重试。免费档（GLM-4.7-Flash）高峰期返回 1305 限流，
+# 不重试的话一遇高峰整个任务直接废掉。AI_RETRY_TIMES=0 可关掉。
+AI_RETRY_TIMES = int((os.getenv("AI_RETRY_TIMES") or "2").strip() or 2)
+RETRY_STATUS = (429, 500, 502, 503, 504)
 MAX_RESULT_CHARS = 5000
 
 
@@ -328,8 +333,8 @@ async def chat(name: str, prompt: str, system: str = "你是一个严谨的软�
     try:
         async with httpx.AsyncClient(timeout=AI_TIMEOUT) as client:
             if kind == "openai":
-                r = await client.post(
-                    f"{base}/chat/completions",
+                r = await _post_retry(
+                    client, f"{base}/chat/completions",
                     headers={"Authorization": f"Bearer {key}"},
                     json={"model": model, "messages": [
                         {"role": "system", "content": system},
@@ -338,7 +343,12 @@ async def chat(name: str, prompt: str, system: str = "你是一个严谨的软�
                 )
                 data = _json_or_error(r, name)
                 try:
-                    answer = data["choices"][0]["message"]["content"]
+                    _m = data["choices"][0]["message"]
+                    answer = _m.get("content") or ""
+                    # 混合思考模型（如 GLM-4.7-Flash）先吐 reasoning，max_tokens 小的时候
+                    # content 会是空的。宁可用推理过程兜底，也别交一份空产出上去。
+                    if not answer.strip() and _m.get("reasoning_content"):
+                        answer = _m["reasoning_content"]
                 except (KeyError, IndexError, TypeError):
                     raise AIError(f"{s['display']} 返回格式异常：{str(data)[:180]}")
                 if usage_out is not None:
@@ -346,8 +356,8 @@ async def chat(name: str, prompt: str, system: str = "你是一个严谨的软�
                 return _clip(answer)
 
             if kind == "claude":
-                r = await client.post(
-                    f"{base}/messages",
+                r = await _post_retry(
+                    client, f"{base}/messages",
                     headers={"x-api-key": key,
                              "anthropic-version": (os.getenv("CLAUDE_API_VERSION") or "2023-06-01").strip()},
                     json={"model": model, "max_tokens": 4096, "system": system,
@@ -397,8 +407,24 @@ async def chat(name: str, prompt: str, system: str = "你是一个严谨的软�
         raise AIError(f"{s['display']} 网络错误：{type(e).__name__}")
 
 
+async def _post_retry(client: "httpx.AsyncClient", url: str, **kw) -> httpx.Response:
+    """带退避的重试：429（限流）/ 5xx 才重试，其它错误立刻返回交上层报错。"""
+    r = None
+    for i in range(max(0, AI_RETRY_TIMES) + 1):
+        r = await client.post(url, **kw)
+        if r.status_code not in RETRY_STATUS:
+            return r
+        if i < AI_RETRY_TIMES:
+            await asyncio.sleep(1.5 * (2 ** i))
+    return r
+
+
 def _json_or_error(r: httpx.Response, name: str) -> dict:
     s = spec(name)
+    if r.status_code == 429:
+        body = (r.text or "").strip().replace("\n", " ")[:160]
+        raise AIError(f"{s['display']} 被限流（429）：{body}。免费档模型高峰期会这样，"
+                      f"已自动重试 {AI_RETRY_TIMES} 次仍不通，稍等再试或换付费模型。")
     if r.status_code >= 400:
         body = (r.text or "").strip().replace("\n", " ")[:200]
         raise AIError(f"{s['display']} 接口返回 {r.status_code}：{body}")

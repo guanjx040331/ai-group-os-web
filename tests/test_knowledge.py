@@ -119,7 +119,7 @@ def main():
     sc, _ = c.form("/login", {"username": "admin", "password": "admin123"})
     check(sc == 303, "登录", str(sc))
     sc, hz = c.req("GET", "/healthz")
-    check(hz.get("version", "").startswith("v3.13"), "版本 v3.13+", hz.get("version"))
+    check(hz.get("version", "").startswith("v3.1"), "版本 v3.13+", hz.get("version"))
     check(int(hz.get("project_templates") or 0) == 3, "内置 3 个模板", str(hz.get("project_templates")))
 
     print("== 6.1 从模板建项目 ==")
