@@ -23,6 +23,7 @@ import io
 import json
 import os
 import secrets
+import time
 from zoneinfo import ZoneInfo
 import sys
 from urllib.parse import quote as url_quote
@@ -36,7 +37,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ai as ai_engine
 
 # --------------------------------------------------------------------------- 配置
-APP_VERSION = "v3.11"
+APP_VERSION = "v3.12"
 
 # ---- 派发并发上限：防"点十下发四十次调用"把预算烧穿 ----
 # 同时最多跑几个任务；多出来的排队等前面跑完（不是拒绝，也不是静默丢弃）
@@ -442,6 +443,43 @@ class TokenUsage(Base):
     created_at = Column(DateTime, default=datetime.utcnow, index=True)
 
 
+class Tool(Base):
+    """v3.12：工具。平台能做的事不该只藏在代码里 —— 注册成工具后，手机上点一下就能调，
+    谁可用、一天能调几次、调了几次都留痕。kind=builtin 走平台内置实现，kind=http 走外部端点。"""
+    __tablename__ = "tools"
+    id = Column(Integer, primary_key=True, index=True)
+    code = Column(String, unique=True, index=True)      # 短代号，如 pool_gate
+    name = Column(String)
+    kind = Column(String, default="builtin")            # builtin / http
+    builtin = Column(String, default="")                # 内置实现名（等于 code 时省略）
+    endpoint = Column(String, default="")               # http 类工具的地址
+    method = Column(String, default="POST")
+    desc = Column(Text, default="")
+    config = Column(Text, default="{}")                 # JSON：默认参数、请求头等
+    enabled = Column(Boolean, default=True)
+    min_role = Column(String, default="user")           # admin / user
+    max_calls_per_day = Column(Integer, default=0)      # 0 = 不限
+    owner_project_id = Column(Integer, ForeignKey("projects.id"), nullable=True)
+    version = Column(String, default="1")
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class ToolRun(Base):
+    """v3.12：工具调用流水。调了几次、成没成、花了多久，一行一条，不给"大概调过"留口子。"""
+    __tablename__ = "tool_runs"
+    id = Column(Integer, primary_key=True, index=True)
+    tool_id = Column(Integer, ForeignKey("tools.id"), index=True)
+    tool_code = Column(String, index=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=True)
+    user_name = Column(String, default="")
+    args = Column(Text, default="{}")
+    ok = Column(Boolean, default=False)
+    output = Column(Text, default="")
+    error = Column(Text, default="")
+    ms = Column(Integer, default=0)
+    created_at = Column(DateTime, default=datetime.utcnow, index=True)
+
+
 class AuditLog(Base):
     """v3.5：操作日志。谁在什么时候对什么做了什么，独立于消息流水（消息面向业务、审计面向追责）。"""
     __tablename__ = "audit_logs"
@@ -774,7 +812,7 @@ __BODY__
 </body>
 </html>"""
 
-NAV_ITEMS = [("/", "首页"), ("/projects", "项目"), ("/routines", "例程"), ("/agents", "AI 员工"), ("/tasks", "任务"),
+NAV_ITEMS = [("/", "首页"), ("/projects", "项目"), ("/routines", "例程"), ("/tools", "工具"), ("/agents", "AI 员工"), ("/tasks", "任务"),
              ("/board", "看板"), ("/stats", "统计"), ("/usage", "用量"), ("/messages", "消息")]
 
 
@@ -883,6 +921,8 @@ def init_db():
                 print("✅ 已创建默认管理员：admin（初始口令取自环境变量 ADMIN_PASSWORD，此处不打印）")
             else:
                 print("⚠️ 已创建默认管理员：admin，当前用的是内置默认口令 —— 请登录后立即到「修改密码」更换，或在平台上设置 ADMIN_PASSWORD 后重建")
+
+        seed_tools(db)          # v3.12：内置工具幂等注册
 
         agents = [
             {"name": "产品经理", "role": "product_manager", "capability_profile": "需求分析、用户调研、PRD撰写"},
@@ -1443,6 +1483,8 @@ async def healthz(db: Session = Depends(get_db)):
         "quotes": db.query(Quote).count(),
         "routines": db.query(Routine).count(),
         "discussions": db.query(Discussion).count(),
+        "tools": db.query(Tool).count(),
+        "tool_runs": db.query(ToolRun).count(),
         "token_usage": db.query(TokenUsage).count(),
         "month_tokens": month_usage_total(db),
         "month_budget": MONTHLY_TOKEN_BUDGET,
@@ -2175,11 +2217,32 @@ def _ai_prompt_raw(task_title: str, task_desc: str, sub_title: str, prev: list, 
 
 
 # --------------------------------------------------------------------------- v3.11 token 记账与预算
+def _bj_day_start_utc(now: Optional[datetime] = None) -> datetime:
+    """北京时间"今天 0 点"对应的 UTC 时刻。库里存的是 UTC，边界必须按北京时间划，
+    否则凌晨那几小时的记录会被算进前一天（实测踩过：16:26 UTC 的记录被当成前一天的）。"""
+    n = now or datetime.utcnow()
+    bj = n + timedelta(hours=8)
+    return bj.replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(hours=8)
+
+
+def _bj_month_start_utc(now: Optional[datetime] = None) -> datetime:
+    n = now or datetime.utcnow()
+    bj = n + timedelta(hours=8)
+    return bj.replace(day=1, hour=0, minute=0, second=0, microsecond=0) - timedelta(hours=8)
+
+
+def _bj_month_end_utc(now: Optional[datetime] = None) -> datetime:
+    start = _bj_month_start_utc(now)
+    bj = start + timedelta(hours=8)
+    y, m = bj.year, bj.month
+    ny, nm = (y + 1, 1) if m == 12 else (y, m + 1)
+    return datetime(ny, nm, 1) - timedelta(hours=8)
+
+
 def month_usage_total(db: Session, when: Optional[datetime] = None) -> int:
-    """本月已花 token（按自然月，UTC）。预算按它卡。"""
-    now = when or datetime.utcnow()
-    start = datetime(now.year, now.month, 1)
-    end = datetime(now.year + (1 if now.month == 12 else 0), 1 if now.month == 12 else now.month + 1, 1)
+    """本月已花 token（按北京时间自然月）。预算按它卡。"""
+    start = _bj_month_start_utc(when)
+    end = _bj_month_end_utc(when)
     row = (db.query(func.coalesce(func.sum(TokenUsage.total_tokens), 0))
            .filter(TokenUsage.created_at >= start, TokenUsage.created_at < end).scalar())
     return int(row or 0)
@@ -2442,6 +2505,240 @@ def platform_verdict(db: Session, task_id: int) -> str:
         parts.append(f"— 未给出结论的岗位：{'、'.join(missing)}（这部分按未决处理，不替它编。）")
     parts.append("— 生效方式：以上按岗位分区取用；冲突时方案听架构、成本听财务、验收听测试。")
     return "\n".join(parts)
+
+
+# --------------------------------------------------------------------------- v3.12 工具市场
+# 内置工具：平台自己会做的事，注册成工具后可以被人点、被限次、被统计。
+TOOL_SEEDS = [
+    {"code": "pool_gate", "name": "池闸门", "builtin": "pool_gate",
+     "desc": "看主力池的 20 日等权滚动收益与是否亮灯（口径同 gate_lamp）。参数：project_code（默认主项目）",
+     "min_role": "user", "max_calls_per_day": 0, "version": "1"},
+    {"code": "fetch_daily", "name": "抓日线", "builtin": "fetch_daily",
+     "desc": "按盯盘清单抓前复权日线入库。参数：project_code、limit（只抓前 N 只，排障用）",
+     "min_role": "user", "max_calls_per_day": 3, "version": "1"},
+    {"code": "routine_status", "name": "今日例程状态", "builtin": "routine_status",
+     "desc": "列今天各条例程跑成什么样（ok/fail/timeout/未到点）。参数：project_code",
+     "min_role": "user", "max_calls_per_day": 0, "version": "1"},
+    {"code": "project_brief", "name": "项目概况", "builtin": "project_brief",
+     "desc": "看项目的资料数、任务数、盯盘数、行情覆盖天数。参数：project_code",
+     "min_role": "user", "max_calls_per_day": 0, "version": "1"},
+]
+
+PRIVATE_HOST_PREFIX = ("127.", "10.", "192.168.", "169.254.", "0.", "localhost", "[::1]")
+BOGUS_NET = tuple(f"172.{i}." for i in range(16, 32))
+
+
+def _tool_project(db: Session, args: dict):
+    """工具参数里给 project_code 就按它找，没给就落主项目。"""
+    code = (args.get("project_code") or "").strip()
+    if code:
+        p = db.query(Project).filter(Project.code == code).first()
+        if p:
+            return p, ""
+        return None, f"找不到项目 code={code}"
+    p = _primary_project(db)
+    if not p:
+        return None, "没有主项目，也没给 project_code"
+    return p, ""
+
+
+def _builtin_pool_gate(db: Session, args: dict) -> dict:
+    p, err = _tool_project(db, args)
+    if err:
+        return {"ok": False, "error": err}
+    res = compute_pool_gate(db, p.id)
+    if not res.get("ok"):
+        return {"ok": False, "error": res.get("msg", "算不出来")}
+    verdict = "亮灯" if res["on"] else "不亮"
+    return {"ok": True, "data": res,
+            "output": (f"{res['date']} 池20日 {res['m20']}%（阈值 {res['threshold']}%）→ {verdict}；"
+                       f"样本 {res['days']} 个交易日 / {res['symbols']} 只；"
+                       f"历史亮灯 {res['on_days']} 天，最近 {res['last_on'] or '无'}")}
+
+
+def _builtin_fetch_daily(db: Session, args: dict) -> dict:
+    p, err = _tool_project(db, args)
+    if err:
+        return {"ok": False, "error": err}
+    items = db.query(WatchItem).filter(WatchItem.project_id == p.id,
+                                       WatchItem.enabled == True).all()   # noqa: E712
+    try:
+        limit = int(args.get("limit") or 0)
+    except (TypeError, ValueError):
+        limit = 0
+    syms = [w.symbol for w in items]
+    if limit > 0:
+        syms = syms[:limit]
+    if not syms:
+        return {"ok": False, "error": "盯盘清单是空的"}
+    total_rows, ok_n, failed = 0, 0, []
+    for sym in syms:
+        try:
+            rows = fetch_daily_bars(sym)
+            if rows:
+                total_rows += upsert_quotes(db, sym, rows)
+                ok_n += 1
+        except Exception as e:
+            failed.append(f"{sym}:{type(e).__name__}")
+    out = f"抓取 {ok_n}/{len(syms)} 只，写入 {total_rows} 根K线"
+    if failed:
+        out += "；失败：" + "、".join(failed[:5]) + ("…" if len(failed) > 5 else "")
+    return {"ok": ok_n > 0, "output": out, "data": {"ok_symbols": ok_n, "rows": total_rows, "failed": failed}}
+
+
+def _builtin_routine_status(db: Session, args: dict) -> dict:
+    p, err = _tool_project(db, args)
+    if err:
+        return {"ok": False, "error": err}
+    today = now_bj().strftime("%Y-%m-%d")
+    rs = (db.query(Routine).filter(Routine.project_id == p.id)
+          .order_by(Routine.at_time.asc()).all())
+    if not rs:
+        return {"ok": False, "error": "这个项目还没有例程"}
+    lines, done, bad = [], 0, 0
+    for r in rs:
+        if r.last_run_date == today:
+            st = r.last_status or "?"
+            done += 1
+            if st in ("fail", "timeout"):
+                bad += 1
+            lines.append(f"{r.at_time} {r.name} → {st}")
+        else:
+            lines.append(f"{r.at_time} {r.name} → 未到点/未跑")
+    head = f"{today} 已跑 {done}/{len(rs)}" + (f"，其中 {bad} 条失败" if bad else "，没有失败")
+    return {"ok": True, "output": head + "\n" + "\n".join(lines), "data": {"total": len(rs), "done": done, "bad": bad}}
+
+
+def _builtin_project_brief(db: Session, args: dict) -> dict:
+    p, err = _tool_project(db, args)
+    if err:
+        return {"ok": False, "error": err}
+    docs = db.query(ProjectDoc).filter(ProjectDoc.project_id == p.id).count()
+    tasks = db.query(Task).filter(Task.project_id == p.id).count()
+    watches = db.query(WatchItem).filter(WatchItem.project_id == p.id).count()
+    syms = [w.symbol for w in db.query(WatchItem).filter(WatchItem.project_id == p.id).all()]
+    qdays = 0
+    qdates = ""
+    if syms:
+        qdays = (db.query(func.count(func.distinct(Quote.date)))
+                 .filter(Quote.symbol.in_(syms)).scalar() or 0)
+        row = (db.query(func.min(Quote.date), func.max(Quote.date))
+               .filter(Quote.symbol.in_(syms)).first())
+        if row and row[0]:
+            qdates = f"{row[0]} ~ {row[1]}"
+    out = (f"项目「{p.name}」{'（主项目）' if p.is_primary else ''}：资料 {docs} 条 / 任务 {tasks} 个 / "
+           f"盯盘 {watches} 只 / 行情 {qdays} 个交易日" + (f"（{qdates}）" if qdates else ""))
+    return {"ok": True, "output": out, "data": {"docs": docs, "tasks": tasks, "watchlist": watches, "quote_days": qdays}}
+
+
+BUILTIN_IMPL = {
+    "pool_gate": _builtin_pool_gate,
+    "fetch_daily": _builtin_fetch_daily,
+    "routine_status": _builtin_routine_status,
+    "project_brief": _builtin_project_brief,
+}
+
+
+def seed_tools(db: Session) -> int:
+    """幂等种子：内置工具缺哪个补哪个，已有的不动（不覆盖人改过的限额与开关）。"""
+    added = 0
+    for spec in TOOL_SEEDS:
+        if db.query(Tool).filter(Tool.code == spec["code"]).first():
+            continue
+        db.add(Tool(code=spec["code"], name=spec["name"], kind="builtin",
+                    builtin=spec["builtin"], desc=spec["desc"], min_role=spec["min_role"],
+                    max_calls_per_day=spec["max_calls_per_day"], version=spec["version"]))
+        added += 1
+    if added:
+        db.commit()
+        print(f"🧰 已注册内置工具 {added} 个：{', '.join(s['code'] for s in TOOL_SEEDS)}")
+    return added
+
+
+def tool_available(db: Session, tool: "Tool", user: Optional[User]) -> str:
+    """能不能用：停用、角色不够、今天次数用完，各自返回一句人话；能用返回空串。"""
+    if not tool.enabled:
+        return "这个工具已停用"
+    if user is None:
+        return "请先登录"
+    if tool.min_role == "admin" and not is_admin(user):
+        return "这个工具只给管理员用"
+    if tool.max_calls_per_day and tool.max_calls_per_day > 0:
+        start = _bj_day_start_utc()
+        used = (db.query(ToolRun).filter(ToolRun.tool_id == tool.id, ToolRun.created_at >= start).count())
+        if used >= tool.max_calls_per_day:
+            return f"今天已经调了 {used} 次，达到上限 {tool.max_calls_per_day}"
+    return ""
+
+
+def _http_url_safe(url: str) -> str:
+    """http 类工具要防 SSRF：只许公网 http(s)，内网/本机一律拒。返回空串=可以。"""
+    from urllib.parse import urlparse
+    u = urlparse(url or "")
+    if u.scheme not in ("http", "https") or not u.hostname:
+        return "地址必须是 http/https 且带主机名"
+    host = u.hostname.lower()
+    if host in ("localhost",) or host.startswith(PRIVATE_HOST_PREFIX) or host.startswith(BOGUS_NET):
+        return "不允许调内网或本机地址"
+    return ""
+
+
+def run_tool(db: Session, tool: "Tool", user: Optional[User], args: dict) -> dict:
+    """统一调用口：所有工具都从这里走，权限、限额、流水、耗时四件事一次做齐。"""
+    t0 = time.time()
+    deny = tool_available(db, tool, user)
+    if deny:
+        return {"ok": False, "error": deny, "tool": tool.code, "denied": True}
+    result = {"ok": False, "error": "未知工具类型"}
+    try:
+        if tool.kind == "builtin":
+            impl = BUILTIN_IMPL.get(tool.builtin or tool.code)
+            if not impl:
+                result = {"ok": False, "error": f"内置实现 {tool.builtin or tool.code} 不存在"}
+            else:
+                result = impl(db, args or {})
+        elif tool.kind == "http":
+            import httpx
+            bad = _http_url_safe(tool.endpoint)
+            if bad:
+                result = {"ok": False, "error": f"端点地址不安全：{bad}"}
+            else:
+                cfg = {}
+                try:
+                    cfg = json.loads(tool.config or "{}")
+                except ValueError:
+                    cfg = {}
+                headers = cfg.get("headers") or {}
+                timeout = float(cfg.get("timeout") or 20)
+                with httpx.Client(timeout=timeout) as client:
+                    if (tool.method or "POST").upper() == "GET":
+                        resp = client.get(tool.endpoint, params=args or {}, headers=headers)
+                    else:
+                        resp = client.post(tool.endpoint, json=args or {}, headers=headers)
+                body = (resp.text or "")[:4000]
+                result = {"ok": resp.status_code < 400, "output": body,
+                          "error": "" if resp.status_code < 400 else f"HTTP {resp.status_code}"}
+        else:
+            result = {"ok": False, "error": f"工具类型 {tool.kind} 不支持"}
+    except Exception as e:
+        result = {"ok": False, "error": f"{type(e).__name__}: {e}"[:300]}
+    ms = int((time.time() - t0) * 1000)
+    db.add(ToolRun(tool_id=tool.id, tool_code=tool.code, user_id=user.id if user else None,
+                   user_name=user.username if user else "", args=json.dumps(args or {}, ensure_ascii=False)[:2000],
+                   ok=bool(result.get("ok")), output=(result.get("output") or "")[:4000],
+                   error=(result.get("error") or "")[:1000], ms=ms))
+    db.commit()
+    result.update({"tool": tool.code, "ms": ms})
+    return result
+
+
+def tool_day_usage(db: Session, tool_id: int) -> tuple:
+    """今日（北京时间）已调次数、成功率。"""
+    start = _bj_day_start_utc()
+    q = db.query(ToolRun).filter(ToolRun.tool_id == tool_id, ToolRun.created_at >= start)
+    total = q.count()
+    ok_n = q.filter(ToolRun.ok == True).count()   # noqa: E712
+    return total, ok_n
 
 
 # --------------------------------------------------------------------------- v3.8 项目层
@@ -2827,6 +3124,208 @@ async def api_discussions(task_id: int, request: Request, db: Session = Depends(
                       for r in rows]}
 
 
+@app.get("/tools", response_class=HTMLResponse)
+async def tools_page(request: Request, db: Session = Depends(get_db)):
+    """v3.12：工具市场首页。我做的每件事都该能被人直接点，而不是只能在代码里跑。"""
+    user = get_user_optional(request, db)
+    if not user:
+        return goto_login()
+    tools = db.query(Tool).order_by(Tool.code.asc()).all()
+    cards = []
+    for t in tools:
+        used, okn = tool_day_usage(db, t.id)
+        deny = tool_available(db, t, user)
+        badge = ('<span class="badge" style="background:#27ae60">可用</span>' if not deny
+                 else f'<span class="badge" style="background:#95a5a6">{esc(deny[:18])}</span>')
+        limit = f"每日上限 {t.max_calls_per_day}" if t.max_calls_per_day else "不限次"
+        cards.append(
+            f'<div class="card"><div class="row"><a href="/tools/{esc(t.code)}"><b>{esc(t.name)}</b></a>{badge}</div>'
+            f'<div class="muted" style="font-size:13px;margin:6px 0">{esc(t.desc)}</div>'
+            f'<div class="meta"><span>代号 {esc(t.code)}</span><span>{esc(t.kind)}</span>'
+            f'<span>今日 {used} 次{"（成功 %d）" % okn if used else ""}</span><span>{limit}</span>'
+            f'<span>{"管理员" if t.min_role == "admin" else "所有成员"}</span></div></div>')
+    body = ('<div class="card"><h2>工具</h2>'
+            '<p class="muted">这里是平台的"能做的事"清单。内置工具由平台自己算，不调外部服务；'
+            'http 类工具可以把外部端点挂进来。每次调用都记流水：谁调的、成没成、花了多久。</p></div>'
+            + ("".join(cards) if cards else '<div class="card">还没有工具。</div>'))
+    return render("工具", body, user, notice_from(request), "/tools")
+
+
+def _tool_form_html(tool: "Tool") -> str:
+    hints = {"project_code": "项目代号（留空用主项目）", "limit": "只抓前 N 只（排障用，留空=全抓）"}
+    fields = ["project_code"]
+    if tool.code == "fetch_daily":
+        fields.append("limit")
+    rows = "".join(
+        f'<label style="display:block;margin:10px 0 4px">{esc(hints.get(f, f))}</label>'
+        f'<input name="{f}" style="width:100%;padding:10px;border:1px solid #ccd;border-radius:8px">'
+        for f in fields)
+    return (f'<form onsubmit="return runTool(event)">{rows}'
+            f'<button class="btn btn-green" style="width:100%;margin-top:14px">▶ 调用</button></form>'
+            '<pre id="out" style="margin-top:14px;white-space:pre-wrap;background:#f7f9fc;'
+            'padding:12px;border-radius:8px;min-height:40px"></pre>'
+            '<script>'
+            'async function runTool(e){e.preventDefault();'
+            'const f=e.target;const d={};for(const i of f.querySelectorAll("input")){if(i.value)d[i.name]=i.value;}'
+            'const o=document.getElementById("out");o.textContent="调用中…";'
+            'const r=await fetch(location.pathname+"/run",{method:"POST",credentials:"same-origin",'
+            'headers:{"content-type":"application/json"},body:JSON.stringify(d)});'
+            'const j=await r.json().catch(()=>({error:"返回不是 JSON"}));'
+            'o.textContent=(j.ok?"✅ ":"❌ ")+(j.output||j.error||"")+"\n\n耗时 "+(j.ms||0)+"ms";'
+            'return false;}'
+            '</script>')
+
+
+@app.get("/tools/{code}", response_class=HTMLResponse)
+async def tool_detail(request: Request, code: str, db: Session = Depends(get_db)):
+    user = get_user_optional(request, db)
+    if not user:
+        return goto_login()
+    tool = db.query(Tool).filter(Tool.code == code).first()
+    if not tool:
+        raise HTTPException(status_code=404, detail="工具不存在")
+    deny = tool_available(db, tool, user)
+    used, okn = tool_day_usage(db, tool.id)
+    runs = (db.query(ToolRun).filter(ToolRun.tool_id == tool.id)
+            .order_by(ToolRun.id.desc()).limit(15).all())
+    runs_html = "".join(
+        f'<tr><td>{r.created_at.strftime("%m-%d %H:%M") if r.created_at else ""}</td>'
+        f'<td>{esc(r.user_name or "")}</td><td>{"✅" if r.ok else "❌"}</td>'
+        f'<td>{esc((r.output or r.error or "")[:80])}</td><td>{r.ms}ms</td></tr>' for r in runs)
+    toggle = ("<button class=\"btn btn-ghost btn-sm\" onclick=\"act2()\">⏸ 停用</button>"
+              if tool.enabled else "<button class=\"btn btn-ghost btn-sm\" onclick=\"act2()\">▶ 启用</button>")
+    body = (
+        f'<div class="card"><div class="row"><h2>{esc(tool.name)}</h2>'
+        f'<span class="badge" style="background:{"#27ae60" if tool.enabled else "#95a5a6"}">'
+        f'{"启用" if tool.enabled else "停用"}</span></div>'
+        f'<p class="muted">{esc(tool.desc)}</p>'
+        f'<div class="meta"><span>代号 {esc(tool.code)}</span><span>类型 {esc(tool.kind)}</span>'
+        f'<span>今日 {used} 次 / 成功 {okn}</span>'
+        f'<span>{"每日上限 %d" % tool.max_calls_per_day if tool.max_calls_per_day else "不限次"}</span>'
+        f'<span>{"仅管理员" if tool.min_role == "admin" else "所有成员"}</span></div></div>'
+        + (f'<div class="flash" style="background:#fdecea;border-color:#f0a8a2;color:#a3281c">⛔ {esc(deny)}</div>'
+           if deny else f'<div class="card">{_tool_form_html(tool)}</div>')
+        + f'<div class="card"><h3>最近 15 次调用</h3><table>'
+          f'<tr><th>时间</th><th>谁</th><th>结果</th><th>输出/错误</th><th>耗时</th></tr>'
+          f'{runs_html or "<tr><td colspan=5>还没人调过</td></tr>"}</table></div>'
+        + f'<div class="card">{toggle}<p class="muted" style="font-size:13px">停用后按钮还在，但一调就被挡，'
+          f'不会静默失败。</p></div>'
+        + '<script>async function act2(){const r=await fetch(location.pathname+"/toggle",'
+          '{method:"POST",credentials:"same-origin"});if(r.ok)location.reload();else alert("失败");}</script>')
+    return render("工具 · " + tool.name, body, user, notice_from(request), "/tools")
+
+
+def _tool_body_args(tool: "Tool", data: dict) -> dict:
+    """只吃工具认识的参数，别把表单里的杂项塞进去（尤其是 _ 开头的）。"""
+    ok_keys = {"project_code", "limit", "symbol", "n"}
+    return {k: v for k, v in (data or {}).items() if k in ok_keys and v not in (None, "")}
+
+
+@app.post("/tools/{code}/run")
+async def tool_run(request: Request, code: str, db: Session = Depends(get_db)):
+    user = get_user_optional(request, db)
+    if not user:
+        raise HTTPException(status_code=401, detail="请先登录")
+    tool = db.query(Tool).filter(Tool.code == code).first()
+    if not tool:
+        raise HTTPException(status_code=404, detail="工具不存在")
+    try:
+        data = await request.json()
+    except Exception:
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    res = run_tool(db, tool, user, _tool_body_args(tool, data))
+    audit(db, user, "调用工具", "tool", tool.id, f"{tool.code} {'ok' if res.get('ok') else 'fail'}", request)
+    sc = 200 if res.get("ok") else (403 if res.get("denied") else 400)
+    return JSONResponse(res, status_code=sc)
+
+
+@app.post("/tools/{code}/toggle")
+async def tool_toggle(request: Request, code: str, db: Session = Depends(get_db)):
+    user = get_user_optional(request, db)
+    if not user or not is_admin(user):
+        raise HTTPException(status_code=403, detail="只有管理员能启停工具")
+    tool = db.query(Tool).filter(Tool.code == code).first()
+    if not tool:
+        raise HTTPException(status_code=404, detail="工具不存在")
+    tool.enabled = not bool(tool.enabled)
+    audit(db, user, "启停工具", "tool", tool.id, f"{code} → {tool.enabled}", request)
+    log_message(db, "工具", f"工具「{tool.name}」已{'启用' if tool.enabled else '停用'}。", user)
+    db.commit()
+    return JSONResponse({"code": code, "enabled": bool(tool.enabled)})
+
+
+@app.post("/admin/tools/import")
+async def tool_import(request: Request, db: Session = Depends(get_db)):
+    """v3.12：注册一个工具。接新工具不改核心 —— 只往表里写一行。"""
+    user = get_user_optional(request, db)
+    if not user or not is_admin(user):
+        raise HTTPException(status_code=403, detail="只有管理员能注册工具")
+    try:
+        data = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="要 JSON")
+    code = (data.get("code") or "").strip()
+    if not code or not code.replace("_", "").replace("-", "").isalnum():
+        raise HTTPException(status_code=400, detail="code 只能是小写字母数字与下划线")
+    if db.query(Tool).filter(Tool.code == code).first():
+        raise HTTPException(status_code=409, detail=f"工具 {code} 已存在")
+    kind = (data.get("kind") or "http").strip()
+    if kind not in ("builtin", "http"):
+        raise HTTPException(status_code=400, detail="kind 只能是 builtin 或 http")
+    if kind == "http":
+        bad = _http_url_safe(data.get("endpoint") or "")
+        if bad:
+            raise HTTPException(status_code=400, detail=f"端点不合格：{bad}")
+    t = Tool(code=code, name=(data.get("name") or code)[:60], kind=kind,
+             builtin=(data.get("builtin") or code), endpoint=(data.get("endpoint") or ""),
+             method=(data.get("method") or "POST").upper(),
+             desc=data.get("desc") or "", config=json.dumps(data.get("config") or {}, ensure_ascii=False),
+             min_role=("admin" if data.get("min_role") == "admin" else "user"),
+             max_calls_per_day=max(0, int(data.get("max_calls_per_day") or 0)),
+             version=str(data.get("version") or "1"), enabled=True)
+    db.add(t)
+    audit(db, user, "注册工具", "tool", None, code, request)
+    db.commit()
+    db.refresh(t)
+    return JSONResponse({"id": t.id, "code": t.code, "kind": t.kind, "enabled": True}, status_code=201)
+
+
+@app.get("/api/tools")
+async def api_tools(request: Request, db: Session = Depends(get_db)):
+    user = get_user_optional(request, db)
+    if not user:
+        raise HTTPException(status_code=401, detail="请先登录")
+    out = []
+    for t in db.query(Tool).order_by(Tool.code.asc()).all():
+        used, okn = tool_day_usage(db, t.id)
+        out.append({"code": t.code, "name": t.name, "kind": t.kind, "enabled": bool(t.enabled),
+                    "min_role": t.min_role, "max_calls_per_day": t.max_calls_per_day,
+                    "used_today": used, "ok_today": okn, "available": not tool_available(db, t, user)})
+    return {"count": len(out), "items": out}
+
+
+@app.post("/api/tools/{code}/run")
+async def api_tool_run(request: Request, code: str, db: Session = Depends(get_db)):
+    """手机端直接调：不改页面，一个 POST 就够。"""
+    user = get_user_optional(request, db)
+    if not user:
+        raise HTTPException(status_code=401, detail="请先登录")
+    tool = db.query(Tool).filter(Tool.code == code).first()
+    if not tool:
+        raise HTTPException(status_code=404, detail="工具不存在")
+    try:
+        data = await request.json()
+    except Exception:
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    res = run_tool(db, tool, user, _tool_body_args(tool, data))
+    sc = 200 if res.get("ok") else (403 if res.get("denied") else 400)
+    return JSONResponse(res, status_code=sc)
+
+
 @app.get("/usage", response_class=HTMLResponse)
 async def usage_page(request: Request, db: Session = Depends(get_db)):
     """v3.11：这张表回答"钱花哪儿了"，按引擎、按步骤、按天都拆开。"""
@@ -2848,7 +3347,17 @@ async def usage_page(request: Request, db: Session = Depends(get_db)):
            (f" / 上限 {st['budget']}（剩 {st['remain']}）" if st['budget'] else "（未设上限，MONTHLY_TOKEN_BUDGET=0 表示不限）") +
            ('<div style="color:#e74c3c;margin-top:8px">已超上限，新的 AI 任务会被拦下。</div>' if st['blocked'] else '') +
            '</div>')
+    tr = (db.query(ToolRun.tool_code, func.count(ToolRun.id),
+                   func.sum(func.cast(ToolRun.ok, Integer)))
+          .group_by(ToolRun.tool_code).all())
+    by_tool = "".join(
+        f"<tr><td>{esc(c or '—')}</td><td>{int(n or 0)}</td><td>{int(o or 0)}</td>"
+        f"<td>{(int(o or 0) * 100 // int(n or 1))}%</td></tr>" for c, n, o in tr)
     body = (bar +
+            '<div class="card"><h3>工具调用（全部时间）</h3>'
+            '<table><tr><th>工具</th><th>次数</th><th>成功</th><th>成功率</th></tr>'
+            + (by_tool or '<tr><td colspan=4>还没有工具调用</td></tr>') + '</table>'
+            '<p style="color:#7f8c8d;font-size:13px">工具不花 token，但会花时间和外部配额，所以单独记一笔。</p></div>'
             '<div class="card"><h3>按引擎</h3><table><tr><th>引擎</th><th>token</th><th>次数</th></tr>'
             + (by_engine or '<tr><td colspan=3>还没有调用记录</td></tr>') + '</table></div>'
             '<div class="card"><h3>按步骤（前 20）</h3><table><tr><th>步骤</th><th>token</th><th>次数</th></tr>'

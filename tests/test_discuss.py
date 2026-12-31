@@ -135,7 +135,12 @@ def main():
         sc, d = c.req("GET", f"/api/discussions?task_id={ta}")
         items = d.get("items") or []
         check(not any(x["stage"] == "final" for x in items), "超预算的讨论没有硬跑到定稿", f"{len(items)} 条")
-        sc, page = c.req("GET", "/messages", raw=True)
+        page = ""
+        for _ in range(8):                      # 中止留痕是在下一阶段开始前写的，给它几秒
+            time.sleep(1.5)
+            _, page = c.req("GET", "/messages", raw=True)
+            if "MONTHLY_TOKEN_BUDGET" in page:
+                break
         check("MONTHLY_TOKEN_BUDGET" in page, "消息流水里留了预算中止的痕迹")
         done()
         return
