@@ -13,7 +13,13 @@ from typing import Optional
 
 import httpx
 
-AI_TIMEOUT = 60.0
+# v3.21：默认 60 秒对"带深度思考的长任务"根本不够（实测一步能跑 58 秒）。
+# 改成 150 秒并可用 AI_TIMEOUT_SECONDS 覆盖。
+AI_TIMEOUT = float((os.getenv("AI_TIMEOUT_SECONDS") or "150").strip() or 150)
+# v3.21：智谱 GLM-4.7-Flash 是混合思考模型，默认会先写一大段 reasoning。
+# 实测同一请求：开思考 57.8s / 3749 tokens / 正文 964 字；关思考 32.5s / 675 tokens / 正文 1424 字。
+# 关掉既快又省，正文还更长。GLM_THINKING=1 可恢复默认行为。
+GLM_THINKING = (os.getenv("GLM_THINKING") or "0").strip() == "1"
 # v3.14：429/5xx 自动退避重试。免费档（GLM-4.7-Flash）高峰期返回 1305 限流，
 # 不重试的话一遇高峰整个任务直接废掉。AI_RETRY_TIMES=0 可关掉。
 AI_RETRY_TIMES = int((os.getenv("AI_RETRY_TIMES") or "2").strip() or 2)
@@ -333,14 +339,19 @@ async def chat(name: str, prompt: str, system: str = "你是一个严谨的软�
     try:
         async with httpx.AsyncClient(timeout=AI_TIMEOUT) as client:
             if kind == "openai":
-                r = await _post_retry(
-                    client, f"{base}/chat/completions",
-                    headers={"Authorization": f"Bearer {key}"},
-                    json={"model": model, "messages": [
-                        {"role": "system", "content": system},
-                        {"role": "user", "content": prompt},
-                    ]},
-                )
+                payload = {"model": model, "messages": [
+                    {"role": "system", "content": system},
+                    {"role": "user", "content": prompt},
+                ]}
+                if name == "glm" and not GLM_THINKING:
+                    payload["thinking"] = {"type": "disabled"}
+                r = await _post_retry(client, f"{base}/chat/completions",
+                                      headers={"Authorization": f"Bearer {key}"}, json=payload)
+                if r.status_code == 400 and "thinking" in (r.text or "").lower() and "thinking" in payload:
+                    # 万一某个 GLM 型号不认这个参数，去掉再发一次，别因为省时间反而报错
+                    payload.pop("thinking", None)
+                    r = await _post_retry(client, f"{base}/chat/completions",
+                                          headers={"Authorization": f"Bearer {key}"}, json=payload)
                 data = _json_or_error(r, name)
                 try:
                     _m = data["choices"][0]["message"]
