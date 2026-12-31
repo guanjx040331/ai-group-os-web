@@ -37,7 +37,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ai as ai_engine
 
 # --------------------------------------------------------------------------- 配置
-APP_VERSION = "v3.17"
+APP_VERSION = "v3.18"
 
 # ---- 派发并发上限：防"点十下发四十次调用"把预算烧穿 ----
 # 同时最多跑几个任务；多出来的排队等前面跑完（不是拒绝，也不是静默丢弃）
@@ -1992,6 +1992,18 @@ async def staff_page(request: Request, db: Session = Depends(get_db)):
     body = (f'<h2>工作台 · AI 员工在干什么</h2>'
             f'<p class="muted">这里看谁在做哪一步、今天出了多少活、哪里卡住了。数据每 10 秒自动刷新。</p>'
             f'{cards}{stuck}<h2>五个岗位</h2>{rows}')
+    body += """<script>
+(function(){
+  var KEY='scroll:'+location.pathname;
+  var y=sessionStorage.getItem(KEY);
+  if(y!==null){window.scrollTo(0, parseInt(y,10));}
+  window.addEventListener('scroll', function(){sessionStorage.setItem(KEY, String(window.scrollY));},{passive:true});
+  setTimeout(function(){
+    if(document.visibilityState==='visible') location.reload();
+    else setTimeout(arguments.callee, 10000);
+  }, 10000);
+})();
+</script>"""
     return render("工作台", body, user, active="/staff")
 
 
@@ -2163,7 +2175,25 @@ async def task_detail(request: Request, task_id: int, db: Session = Depends(get_
         task.status == "dispatched" and any(x.status == "pending" for x in subs)
         and not pipeline_blockers(db, task))
     if running:
-        auto_refresh = '<script>setTimeout(function(){location.reload()}, 4000);</script>'
+        # v3.18：整页 reload 在手机上是"一卡一卡"的主因。改成：只在页面可见时刷新、
+        # 刷新前记住滚动位置、间隔放到 8 秒，并跳过正在输入的场景。
+        auto_refresh = """<script>
+(function(){
+  var KEY='scroll:'+location.pathname;
+  var y=sessionStorage.getItem(KEY);
+  if(y!==null){window.scrollTo(0, parseInt(y,10));}
+  window.addEventListener('scroll', function(){
+    sessionStorage.setItem(KEY, String(window.scrollY));
+  }, {passive:true});
+  function tick(){
+    if(document.visibilityState!=='visible'){setTimeout(tick, 4000); return;}
+    var el=document.activeElement;
+    if(el && (el.tagName==='INPUT'||el.tagName==='TEXTAREA')){setTimeout(tick, 4000); return;}
+    location.reload();
+  }
+  setTimeout(tick, 8000);
+})();
+</script>"""
 
     body = f"""
     <div class="card">
@@ -4817,12 +4847,23 @@ def project_detail(project_id: int, request: Request, db: Session = Depends(get_
     groups: dict = {}
     for d in docs:
         groups.setdefault(d.category or "文档", []).append(d)
+    # v3.18：611 篇资料一次性渲染会把首屏 HTML 撑到几 MB，手机上直接卡死。
+    # 默认每类只展开前 8 篇，其余给「展开全部」；正文摘要也截断，别整篇塞进 DOM。
+    show_all = request.query_params.get("all") == "1"
+    per_cat = 8
     doc_html = ""
     for cat, items in groups.items():
-        doc_html += f'<h4>{esc(cat)}（{len(items)}）</h4>'
-        for d in items:
+        shown = items if show_all else items[:per_cat]
+        doc_html += (f'<h4>{esc(cat)}（{len(items)}）'
+                     + ("" if show_all or len(items) <= per_cat else
+                        f' <span class="muted" style="font-size:13px;font-weight:400">'
+                        f'· 只显示前 {per_cat} 篇，<a href="/projects/{p.id}?all=1">展开全部 {len(items)} 篇</a></span>')
+                     + '</h4>')
+        for d in shown:
             size_kb = f"{d.size / 1024:.0f} KB" if d.size else ""
-            excerpt = d.excerpt or ""
+            excerpt = (d.excerpt or "")
+            if len(excerpt) > 1200 and not show_all:
+                excerpt = excerpt[:1200] + "…（展开全部后可看完整正文）"
             if excerpt:
                 inner = (f'<pre style="white-space:pre-wrap;word-break:break-word;max-height:380px;'
                          f'overflow:auto;margin:8px 0 0">{esc(excerpt)}</pre>')
