@@ -37,7 +37,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ai as ai_engine
 
 # --------------------------------------------------------------------------- 配置
-APP_VERSION = "v3.15"
+APP_VERSION = "v3.16"
 
 # ---- 派发并发上限：防"点十下发四十次调用"把预算烧穿 ----
 # 同时最多跑几个任务；多出来的排队等前面跑完（不是拒绝，也不是静默丢弃）
@@ -845,7 +845,7 @@ __BODY__
 </body>
 </html>"""
 
-NAV_ITEMS = [("/", "首页"), ("/projects", "项目"), ("/routines", "例程"), ("/tools", "工具"), ("/knowledge", "记忆"), ("/agents", "AI 员工"), ("/tasks", "任务"),
+NAV_ITEMS = [("/", "首页"), ("/projects", "项目"), ("/routines", "例程"), ("/tools", "工具"), ("/knowledge", "记忆"), ("/staff", "工作台"), ("/agents", "AI 员工"), ("/tasks", "任务"),
              ("/board", "看板"), ("/stats", "统计"), ("/usage", "用量"), ("/messages", "消息")]
 
 
@@ -1886,6 +1886,115 @@ def _maybe_complete_task(db: Session, task: Task, user: User):
         db.commit()
 
 
+# --------------------------------------------------------------------------- v3.16 AI 员工工作台
+def staff_snapshot(db: Session) -> dict:
+    """谁在干什么：按岗位汇总今天的产出、正在做的事、最近一次结果。"""
+    start = _bj_day_start_utc()
+    agents = db.query(Agent).order_by(Agent.id).all()
+    subs = db.query(SubTask).all()
+    def _t(x):
+        return x.started_at or x.created_at
+    today = [x for x in subs if _t(x) and _t(x) >= start]
+    tasks = {t.id: t for t in db.query(Task).all()}
+    rows = []
+    for a in agents:
+        mine = [x for x in today if x.assigned_to == a.id]
+        done = [x for x in mine if x.status == "completed"]
+        failed = [x for x in mine if x.status == "failed"]
+        doing = [x for x in subs if x.assigned_to == a.id and x.status == "in_progress"]
+        durs = [int((x.completed_at - x.started_at).total_seconds())
+                for x in done if x.started_at and x.completed_at]
+        last = None
+        if done:
+            last = max(done, key=lambda x: x.completed_at or datetime.min)
+        rows.append({
+            "id": a.id, "name": a.name, "role": a.role,
+            "engine": ai_engine.SPECS.get(a.provider or "", {}).get("display", a.provider or "未指定"),
+            "doing": ({"subtask": doing[0].title,
+                       "task": (tasks.get(doing[0].task_id).title if tasks.get(doing[0].task_id) else "?"),
+                       "since": doing[0].started_at.strftime("%H:%M") if doing[0].started_at else ""}
+                      if doing else None),
+            "today_done": len(done), "today_failed": len(failed),
+            "avg_seconds": (sum(durs) // len(durs)) if durs else 0,
+            "last": ({"at": last.completed_at.strftime("%m-%d %H:%M") if last.completed_at else "",
+                      "task": (tasks.get(last.task_id).title if tasks.get(last.task_id) else "?"),
+                      "text": (last.result or "")[:160]} if last else None),
+        })
+    stuck = []
+    for t in db.query(Task).filter(Task.status != "completed").all():
+        mine = [x for x in subs if x.task_id == t.id]
+        if not mine:
+            stuck.append({"id": t.id, "title": t.title, "why": "已派发但没有子任务" if t.status == "dispatched" else "还没派发",
+                          "circuit": bool(t.circuit_open_at)})
+            continue
+        open_steps = [x for x in mine if x.status != "completed"]
+        if open_steps:
+            nxt = open_steps[0]
+            stuck.append({"id": t.id, "title": t.title,
+                          "why": f"卡在「{nxt.title}」（{SUBTASK_STATUS_TEXT.get(nxt.status, nxt.status)}）",
+                          "circuit": bool(t.circuit_open_at)})
+    tok = db.query(func.sum(TokenUsage.total_tokens)).filter(TokenUsage.created_at >= start).scalar() or 0
+    runs = db.query(TokenUsage).filter(TokenUsage.created_at >= start).count()
+    return {
+        "asof": now_bj().strftime("%Y-%m-%d %H:%M"),
+        "today": {"done": sum(r["today_done"] for r in rows), "failed": sum(r["today_failed"] for r in rows),
+                  "calls": runs, "tokens": int(tok), "doing": sum(1 for r in rows if r["doing"])},
+        "agents": rows,
+        "stuck": stuck,
+    }
+
+
+@app.get("/api/staff")
+async def api_staff(request: Request, db: Session = Depends(get_db)):
+    user = get_user_optional(request, db)
+    if not user:
+        return JSONResponse({"error": "请先登录"}, status_code=401)
+    return JSONResponse(staff_snapshot(db))
+
+
+@app.get("/staff", response_class=HTMLResponse)
+async def staff_page(request: Request, db: Session = Depends(get_db)):
+    user = get_user_optional(request, db)
+    if not user:
+        return goto_login()
+    d = staff_snapshot(db)
+    t = d["today"]
+    cards = (
+        f'<div class="card"><h3>今日概况</h3><p class="muted">统计口径：北京时间 {d["asof"]} 为准的当天 0 点起</p>'
+        f'<table><tr><th>正在处理</th><th>今天完成</th><th>今天失败</th><th>AI 调用</th><th>消耗 token</th></tr>'
+        f'<tr><td><b>{t["doing"]}</b> 个岗位</td><td><b>{t["done"]}</b> 步</td><td><b>{t["failed"]}</b> 步</td>'
+        f'<td>{t["calls"]} 次</td><td>{t["tokens"]}</td></tr></table></div>'
+    )
+    rows = ""
+    for r in d["agents"]:
+        if r["doing"]:
+            st = (f'<span class="badge" style="background:#3498db">正在做</span> {esc(r["doing"]["subtask"])}'
+                  f'<br><span class="muted">属于任务「{esc(r["doing"]["task"])}」，{esc(r["doing"]["since"])} 开始</span>')
+        else:
+            st = '<span class="badge" style="background:#95a5a6">空闲</span>'
+        last = (f'<span class="muted">{esc(r["last"]["at"])} · 任务「{esc(r["last"]["task"])}」</span><br>'
+                f'<span style="font-size:13px">{esc(r["last"]["text"])}…</span>') if r["last"] else '<span class="muted">今天还没有产出</span>'
+        avg = f'{r["avg_seconds"]} 秒' if r["avg_seconds"] else "-"
+        rows += (f'<div class="card"><h3>{esc(r["name"])} <span class="muted" style="font-size:13px">'
+                 f'· {esc(r["engine"])}</span></h3>'
+                 f'<p>{st}</p>'
+                 f'<p class="muted">今天完成 {r["today_done"]} 步 · 失败 {r["today_failed"]} 步 · 平均耗时 {avg}</p>'
+                 f'<p>{last}</p></div>')
+    if not d["agents"]:
+        rows = '<div class="empty">还没有 AI 员工</div>'
+    stuck = ""
+    if d["stuck"]:
+        items = "".join(
+            f'<li><a href="/tasks/{s["id"]}">{esc(s["title"])}</a> —— {esc(s["why"])}'
+            f'{"　<span class=\"badge\" style=\"background:#e74c3c\">已熔断</span>" if s["circuit"] else ""}</li>'
+            for s in d["stuck"])
+        stuck = f'<div class="card"><h3>卡住的任务（{len(d["stuck"])}）</h3><ul>{items}</ul></div>'
+    body = (f'<h2>工作台 · AI 员工在干什么</h2>'
+            f'<p class="muted">这里看谁在做哪一步、今天出了多少活、哪里卡住了。数据每 10 秒自动刷新。</p>'
+            f'{cards}{stuck}<h2>五个岗位</h2>{rows}')
+    return render("工作台", body, user, active="/staff")
+
+
 @app.get("/tasks/{task_id}", response_class=HTMLResponse)
 async def task_detail(request: Request, task_id: int, db: Session = Depends(get_db)):
     user = get_user_optional(request, db)
@@ -1997,8 +2106,13 @@ async def task_detail(request: Request, task_id: int, db: Session = Depends(get_
                 f'<button class="btn btn-green" style="width:100%;margin-top:10px" '
                 f'onclick="act(\'/tasks/{task.id}/ai-run\')">▶ 继续 AI 执行</button>'
             )
-        else:
+        elif subs:
             action_block = '<div class="flash ok">✅ 全部子任务已完成</div>'
+        else:
+            action_block = ('<div class="flash err">⚠️ 这个任务状态是「已派发」，但一个子任务都没生成。'
+                            '通常是派发时 AI 拆解失败（可能撞限流）。点下面的按钮重新派发。</div>'
+                            f'<button class="btn btn-green" style="width:100%;margin-top:10px" '
+                            f'onclick="act(\'/tasks/{task.id}/dispatch\')">🚀 重新派发</button>')
 
     reset_block = ""
     if subs and task.status != "completed":
@@ -2018,10 +2132,15 @@ async def task_detail(request: Request, task_id: int, db: Session = Depends(get_
 
     if task.circuit_open_at:
         stamp = task.circuit_open_at.strftime("%m-%d %H:%M")
+        streak_now = int(task.fail_streak or 0)
+        if streak_now >= TASK_FAIL_STREAK_LIMIT:
+            why = (f'连续失败 {streak_now} 次，达阈值 {TASK_FAIL_STREAK_LIMIT}，自动执行已停。查完原因再放行。')
+        else:
+            why = (f'当时连续失败达阈值 {TASK_FAIL_STREAK_LIMIT} 才停的，之后计数被清零了'
+                   f'（旧版本 bug，v3.16 已修）。自动执行仍是停着的，放行后才能继续。')
         action_block = (
             f'<div class="flash" style="background:#fdecea;border-color:#f0a8a2;color:#a3281c">'
-            f'⛔ 已熔断（{stamp}）：连续失败 {task.fail_streak} 次，达阈值 {TASK_FAIL_STREAK_LIMIT}，自动执行已停。'
-            f'查完原因再放行。</div>'
+            f'⛔ 已熔断（{stamp}）：{why}</div>'
             f'<button class="btn btn-green" style="width:100%;margin-top:10px" '
             f'onclick="act(\'/tasks/{task.id}/circuit-reset\')">🔓 放行（清零失败计数）</button>'
         ) + action_block
@@ -2034,7 +2153,7 @@ async def task_detail(request: Request, task_id: int, db: Session = Depends(get_
     if task.id in PIPELINE_WAITING:
         action_block += (f'<div class="flash" style="background:#eef3ff;border-color:#a9c2f0;color:#26467f">'
                          f'⏳ 已排队：并发上限 {AI_MAX_CONCURRENT_TASKS} 个任务，前面跑完自动开始。</div>')
-    elif task.id in PIPELINE_RUNNING:
+    elif task.id in PIPELINE_RUNNING and not task.circuit_open_at:
         action_block += (f'<div class="flash" style="background:#eafaf1;border-color:#a8dfc1;color:#1e6b45">'
                          f'🤖 AI 正在执行，页面每 4 秒自动刷新。</div>')
 
@@ -2412,7 +2531,9 @@ async def _discuss_once(db_factory, task_id: int, role: str, stage: str, round_n
                 text = await ai_engine.chat(actual, prompt, usage_out=usage)
         except Exception as e:
             msg = (str(e) if isinstance(e, ai_engine.AIError) else f"{type(e).__name__}: {e}")[:500]
-            db.query(Task).filter(Task.id == task_id).update({Task.fail_streak: 0}, synchronize_session=False)
+            # v3.16 修正：这里原来会把 fail_streak 清成 0。后果是任务已经熔断、计数却被抹掉，
+            # 页面显示「连续失败 0 次，达阈值 3」自相矛盾，而且永远再熔不到阈值。
+            # 讨论是 5 路并发，单路失败不该影响任务级计数 —— 由讨论收尾处统一判定。
             db.commit()
             return {"role": role, "ok": False, "text": "", "error": msg, "engine": actual}
         cap = FINANCE_MAX_TOKENS if role == "finance" else 0
