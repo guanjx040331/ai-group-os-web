@@ -37,7 +37,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ai as ai_engine
 
 # --------------------------------------------------------------------------- 配置
-APP_VERSION = "v3.12"
+APP_VERSION = "v3.13"
 
 # ---- 派发并发上限：防"点十下发四十次调用"把预算烧穿 ----
 # 同时最多跑几个任务；多出来的排队等前面跑完（不是拒绝，也不是静默丢弃）
@@ -443,6 +443,39 @@ class TokenUsage(Base):
     created_at = Column(DateTime, default=datetime.utcnow, index=True)
 
 
+class Knowledge(Base):
+    """v3.13：记忆库。分两种口径存，别混着用 ——
+    scope=project 记「这个项目踩过什么坑」，scope=role 记「这个岗位擅长什么」。
+    source 是防污染的关键：mock 端点跑出来的东西不许当真经验，推荐时默认不推。"""
+    __tablename__ = "knowledge"
+    id = Column(Integer, primary_key=True, index=True)
+    scope = Column(String, default="project", index=True)     # project / role
+    project_id = Column(Integer, ForeignKey("projects.id"), nullable=True, index=True)
+    role = Column(String, default="", index=True)             # scope=role 时用
+    title = Column(String, default="")
+    content = Column(Text, default="")
+    tags = Column(String, default="", index=True)             # 逗号分隔，供关键词匹配
+    source = Column(String, default="manual", index=True)     # real 真AI / mock 假端点 / manual 人写
+    confidence = Column(Integer, default=50)                  # 0-100，人工写的默认 80
+    hits = Column(Integer, default=0)                         # 被推荐过几次
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow)
+
+
+class ProjectTemplate(Base):
+    """v3.13：项目模板。「开发 App」「写报告」「做调研」各自该有哪些例程、什么口径的 brief，
+    存成模板后一键生成，不用每次从空白开始想。"""
+    __tablename__ = "project_templates"
+    id = Column(Integer, primary_key=True, index=True)
+    code = Column(String, unique=True, index=True)
+    name = Column(String)
+    desc = Column(Text, default="")
+    brief = Column(Text, default="")        # 项目背景模板
+    rules = Column(Text, default="")        # 纪律模板
+    routines = Column(Text, default="[]")   # JSON：[{code,name,at_time,weekdays,checklist,grace_minutes}]
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
 class Tool(Base):
     """v3.12：工具。平台能做的事不该只藏在代码里 —— 注册成工具后，手机上点一下就能调，
     谁可用、一天能调几次、调了几次都留痕。kind=builtin 走平台内置实现，kind=http 走外部端点。"""
@@ -812,7 +845,7 @@ __BODY__
 </body>
 </html>"""
 
-NAV_ITEMS = [("/", "首页"), ("/projects", "项目"), ("/routines", "例程"), ("/tools", "工具"), ("/agents", "AI 员工"), ("/tasks", "任务"),
+NAV_ITEMS = [("/", "首页"), ("/projects", "项目"), ("/routines", "例程"), ("/tools", "工具"), ("/knowledge", "记忆"), ("/agents", "AI 员工"), ("/tasks", "任务"),
              ("/board", "看板"), ("/stats", "统计"), ("/usage", "用量"), ("/messages", "消息")]
 
 
@@ -923,6 +956,7 @@ def init_db():
                 print("⚠️ 已创建默认管理员：admin，当前用的是内置默认口令 —— 请登录后立即到「修改密码」更换，或在平台上设置 ADMIN_PASSWORD 后重建")
 
         seed_tools(db)          # v3.12：内置工具幂等注册
+        seed_templates(db)      # v3.13：内置项目模板幂等注册
 
         agents = [
             {"name": "产品经理", "role": "product_manager", "capability_profile": "需求分析、用户调研、PRD撰写"},
@@ -1484,6 +1518,8 @@ async def healthz(db: Session = Depends(get_db)):
         "routines": db.query(Routine).count(),
         "discussions": db.query(Discussion).count(),
         "tools": db.query(Tool).count(),
+        "knowledge": db.query(Knowledge).count(),
+        "project_templates": db.query(ProjectTemplate).count(),
         "tool_runs": db.query(ToolRun).count(),
         "token_usage": db.query(TokenUsage).count(),
         "month_tokens": month_usage_total(db),
@@ -2426,6 +2462,7 @@ async def _run_discussion_body(task_id: int):
 
         rounds = MAX_DISCUSS_ROUNDS
         aborted = ""
+        engines: set = set()
         for round_no in range(1, rounds + 1):
             for stage in DISCUSS_STAGES:
                 if stage == "consensus" and round_no < rounds:
@@ -2440,6 +2477,8 @@ async def _run_discussion_body(task_id: int):
                     for r in roles
                 ])
                 for res in results:
+                    if res.get("engine"):
+                        engines.add(res["engine"])
                     if res["ok"]:
                         vis = "public" if stage != "debate" else f"role:{res['role']}"
                         db.add(Discussion(project_id=project_id, task_id=task_id, round_no=round_no,
@@ -2471,8 +2510,10 @@ async def _run_discussion_body(task_id: int):
                           visibility="public", decided_by="platform"))
         log_message(db, "讨论定稿", "平台主持人已按规则合成定稿（方案以架构为准、成本以财务为准、验收以测试为准）。", None, task_id)
         db.commit()
-        reset_fail_streak(db, task_id)
         t = db.query(Task).filter(Task.id == task_id).first()
+        if t:
+            settle_role_memory(db, t, project_id, engines)      # v3.13：按岗位沉淀，假端点标 mock
+        reset_fail_streak(db, task_id)
         if t and t.status != "completed":
             t.status = "completed"
             t.completed_at = datetime.utcnow()
@@ -2739,6 +2780,229 @@ def tool_day_usage(db: Session, tool_id: int) -> tuple:
     total = q.count()
     ok_n = q.filter(ToolRun.ok == True).count()   # noqa: E712
     return total, ok_n
+
+
+# --------------------------------------------------------------------------- v3.13 记忆库与项目模板
+MOCK_HOST_MARKS = ("127.0.0.1", "localhost", "0.0.0.0", "[::1]", "host.docker.internal")
+
+
+def engine_is_mock(name: str) -> bool:
+    """这个引擎是不是打到假端点。记忆库靠它做防污染：假端点跑出来的不当真经验。"""
+    if not name:
+        return False
+    try:
+        u = ai_engine.base_url(name)
+    except Exception:
+        return False
+    return any(m in (u or "") for m in MOCK_HOST_MARKS)
+
+
+def _auto_tags(text: str, limit: int = 8) -> str:
+    """不调 AI 的粗粒度标签：取正文前段的二字片段。
+    不求精准，求"能被关键词召回"——真实标签靠人补，机器只负责不漏。"""
+    import re as _re
+    clean = _re.sub(r"[\s，。、；：！？,.;:!?\"'（）()\[\]【】《》<>/\\|·—\-]+", "", text or "")
+    seen, out = set(), []
+    for i in range(len(clean) - 1):
+        bg = clean[i:i + 2]
+        if bg not in seen:
+            seen.add(bg)
+            out.append(bg)
+        if len(out) >= limit:
+            break
+    return ",".join(out)
+
+
+def remember(db: Session, *, scope: str, title: str, content: str, project_id=None, role: str = "",
+             tags: str = "", source: str = "manual", confidence: int = 80) -> "Knowledge":
+    """写一条记忆。同一 scope+标题 的重复写会更新内容而不是堆一堆。"""
+    tags = tags or _auto_tags(title + " " + (content or ""))
+    k = None
+    if scope == "project" and project_id:
+        k = (db.query(Knowledge)
+             .filter(Knowledge.scope == "project", Knowledge.project_id == project_id,
+                     Knowledge.title == title[:200]).first())
+    elif scope == "role" and role:
+        k = (db.query(Knowledge)
+             .filter(Knowledge.scope == "role", Knowledge.role == role,
+                     Knowledge.title == title[:200]).first())
+    if k:
+        k.content = (content or "")[:4000]
+        k.tags = tags
+        k.source = source
+        k.confidence = confidence
+        k.updated_at = datetime.utcnow()
+    else:
+        k = Knowledge(scope=scope, project_id=project_id if scope == "project" else None,
+                      role=role if scope == "role" else "", title=title[:200],
+                      content=(content or "")[:4000], tags=tags, source=source, confidence=confidence)
+        db.add(k)
+    db.commit()
+    return k
+
+
+def settle_role_memory(db: Session, task, project_id, engines) -> int:
+    """讨论定稿后，按岗位沉淀「这一岗在这个任务里的结论」。
+    只有真实引擎跑出来的才标 real；打到假端点的一律标 mock，推荐时默认不推。"""
+    src = "mock" if any(engine_is_mock(e) for e in (engines or [])) else (
+        "real" if engines else "manual")
+    rows = (db.query(Discussion)
+            .filter(Discussion.task_id == task.id, Discussion.stage == "consensus")
+            .order_by(Discussion.id.asc()).all())
+    last = {}
+    for r in rows:
+        last[r.speaker] = r.content or ""
+    n = 0
+    for role, text in last.items():
+        if not text.strip():
+            continue
+        remember(db, scope="role", role=role,
+                 title=f"{_role_display(role)} · {(task.title or '')[:60]}",
+                 content=text, tags=_auto_tags((task.title or "") + " " + text),
+                 source=src, confidence=60 if src == "mock" else 75)
+        n += 1
+    if n:
+        log_message(db, "记忆沉淀",
+                    f"任务「{task.title}」的讨论结论已按岗位沉淀 {n} 条记忆（来源：{src}）。", None, task.id)
+        db.commit()
+    return n
+
+
+def settle_project_memory(db: Session, project) -> int:
+    """项目归档时沉淀一条项目记忆：谁、做了什么、结论是什么、还欠什么。
+    只收已完成的任务，且把每条任务的来源标出来 —— 混进假数据会污染以后的项目。"""
+    tasks = (db.query(Task).filter(Task.project_id == project.id, Task.status == "completed")
+             .order_by(Task.id.asc()).all())
+    if not tasks:
+        remember(db, scope="project", project_id=project.id,
+                 title=f"{project.name} · 归档总结（{now_bj().strftime('%Y-%m-%d')}）",
+                 content="这个项目归档时没有任何已完成的任务：要么没开工，要么开了一半就停了。"
+                         "记下来是为了下次看到同类项目别再空转。",
+                 tags=_auto_tags(project.name + " " + (project.brief or "")),
+                 source="manual", confidence=40)
+        log_message(db, "记忆沉淀", f"项目「{project.name}」已归档，但没有已完成任务，仅留一条空档记录。", None)
+        db.commit()
+        return 1
+    lines, mock_n = [], 0
+    for t in tasks:
+        engines = {u.engine for u in db.query(TokenUsage).filter(TokenUsage.task_id == t.id).all()}
+        src = "mock" if (engines and all(engine_is_mock(e) for e in engines)) else (
+            "real" if engines else "manual")
+        if src == "mock":
+            mock_n += 1
+        lines.append(f"— {t.title}（{src}）：{((t.result or '')[:260] or '无产出').replace(chr(10), ' ')}")
+    content = f"项目「{project.name}」累计完成 {len(tasks)} 个任务，其中 {mock_n} 个来自假端点。\n" + "\n".join(lines[:12])
+    remember(db, scope="project", project_id=project.id,
+             title=f"{project.name} · 归档总结（{now_bj().strftime('%Y-%m-%d')}）",
+             content=content, tags=_auto_tags(project.name + " " + (project.brief or "")),
+             source="mock" if mock_n == len(tasks) else "mixed", confidence=50)
+    log_message(db, "记忆沉淀",
+                f"项目「{project.name}」已归档，沉淀 1 条项目记忆（{len(tasks)} 个已完成任务，其中 {mock_n} 个来自假端点）。",
+                None)
+    db.commit()
+    return 1
+
+
+def suggest_knowledge(db: Session, text: str, project_id=None, limit: int = 5,
+                      include_mock: bool = False) -> list:
+    """经验推荐（6.3）：纯关键词召回，不调 AI，所以结果可复现、不花钱。
+    默认不推假端点产出的记忆 —— 那是验证用的，当真经验会把人带偏。"""
+    q = (text or "").strip()
+    if not q:
+        return []
+    qb = set(_auto_tags(q, 12).split(","))
+    rows = db.query(Knowledge)
+    if project_id:
+        rows = rows.filter(or_(Knowledge.scope == "project", Knowledge.scope == "role"))
+    if not include_mock:
+        rows = rows.filter(Knowledge.source != "mock")
+    scored = []
+    for k in rows.all():
+        tags = set((k.tags or "").split(","))
+        hit = len(qb & tags)
+        if hit == 0:
+            continue
+        score = hit * 2 + (k.hits or 0) * 0.2 + {"manual": 1.5, "real": 1.0}.get(k.source, 0)
+        scored.append((score, k, hit))
+    scored.sort(key=lambda x: -x[0])
+    out = []
+    for score, k, hit in scored[:limit]:
+        k.hits = (k.hits or 0) + 1
+        out.append({"id": k.id, "scope": k.scope, "role": k.role, "title": k.title,
+                    "content": k.content, "tags": k.tags, "source": k.source,
+                    "confidence": k.confidence, "score": round(score, 2), "matched": hit})
+    if out:
+        db.commit()
+    return out
+
+
+TEMPLATE_SEEDS = [
+    {"code": "dev_app", "name": "开发一个 App", "desc": "从需求到上线的标准开发节奏",
+     "brief": "目标：做一个能用的 App，先跑通最小闭环再谈体验。\n边界：先不定长期架构，第一版以能交付为准。",
+     "rules": "1) 每一步都要能验收，不接受「基本完成」。\n2) 改动前备份，改动后验证。\n3) 失败要留痕，不静默重试。",
+     "routines": [{"code": "tpl_dev_1", "name": "每日构建检查", "at_time": "09:00", "weekdays": "1,2,3,4,5",
+                   "checklist": "构建是否通过、依赖是否齐全、昨天遗留问题是否清掉", "grace_minutes": 60}]},
+    {"code": "report", "name": "写一份报告", "desc": "结论先行的报告写作节奏",
+     "brief": "目标：给一个能被人直接拿去用的结论，不是资料堆砌。\n边界：没有数据就用假设并标明假设。",
+     "rules": "1) 结论放开头，证据放后面。\n2) 每个数字要有取价源与 as of。\n3) 不确定的地方明说不确定。",
+     "routines": [{"code": "tpl_rep_1", "name": "资料齐全性检查", "at_time": "10:00", "weekdays": "1,2,3,4,5",
+                   "checklist": "数据源是否齐全、口径是否一致、结论是否已被证据支撑", "grace_minutes": 60}]},
+    {"code": "research", "name": "做一次调研", "desc": "从问题到可执行建议的调研节奏",
+     "brief": "目标：回答一个具体问题，并给出能执行的动作。\n边界：区分事实、推断、猜测三类，不许混着写。",
+     "rules": "1) 先定义问题，再找资料。\n2) 引用要给来源。\n3) 结论必须能落到「下一步做什么」。",
+     "routines": [{"code": "tpl_res_1", "name": "调研进度复盘", "at_time": "17:00", "weekdays": "1,2,3,4,5",
+                   "checklist": "今天验证了哪些假设、推翻了哪些、明天要验哪个", "grace_minutes": 120}]},
+]
+
+
+def seed_templates(db: Session) -> int:
+    added = 0
+    for t in TEMPLATE_SEEDS:
+        if db.query(ProjectTemplate).filter(ProjectTemplate.code == t["code"]).first():
+            continue
+        db.add(ProjectTemplate(code=t["code"], name=t["name"], desc=t["desc"], brief=t["brief"],
+                               rules=t["rules"], routines=json.dumps(t["routines"], ensure_ascii=False)))
+        added += 1
+    if added:
+        db.commit()
+        print(f"📐 已内置项目模板 {added} 个：{', '.join(t['code'] for t in TEMPLATE_SEEDS)}")
+    return added
+
+
+def create_project_from_template(db: Session, tpl: "ProjectTemplate", name: str, code: str) -> "Project":
+    """一键生成：建项目 + 套 brief/纪律 + 建模板例程。同 code 已存在则只补不删。"""
+    p = db.query(Project).filter(Project.code == code).first()
+    if not p:
+        p = Project(code=code, name=name)
+        db.add(p)
+        db.flush()
+    p.name = name[:120]
+    p.brief = tpl.brief or ""
+    p.rules = tpl.rules or ""
+    p.status = "active"
+    p.updated_at = datetime.utcnow()
+    try:
+        rs = json.loads(tpl.routines or "[]")
+    except ValueError:
+        rs = []
+    for rt in rs:
+        c = (rt.get("code") or "").strip()
+        if not c:
+            continue
+        obj = db.query(Routine).filter(Routine.code == c).first()
+        if not obj:
+            obj = Routine(code=c[:40])
+            db.add(obj)
+        obj.project_id = p.id
+        obj.name = (rt.get("name") or c)[:80]
+        obj.at_time = (rt.get("at_time") or "09:00")[:5]
+        obj.weekdays = rt.get("weekdays") or "1,2,3,4,5"
+        obj.checklist = rt.get("checklist") or ""
+        obj.grace_minutes = int(rt.get("grace_minutes") or 30)
+        obj.status = "active"
+        obj.executor = rt.get("executor") or ""
+    db.commit()
+    return p
 
 
 # --------------------------------------------------------------------------- v3.8 项目层
@@ -3122,6 +3386,147 @@ async def api_discussions(task_id: int, request: Request, db: Session = Depends(
                        "visibility": r.visibility, "decided_by": r.decided_by,
                        "content": r.content, "at": r.created_at.isoformat() if r.created_at else ""}
                       for r in rows]}
+
+
+SOURCE_TEXT = {"real": "真 AI", "mock": "假端点", "manual": "人工", "mixed": "混合"}
+
+
+@app.get("/knowledge", response_class=HTMLResponse)
+async def knowledge_page(request: Request, db: Session = Depends(get_db),
+                         scope: str = "", show_mock: int = 0):
+    """v3.13：记忆库。两种口径分开列，假端点产出的默认藏起来。"""
+    user = get_user_optional(request, db)
+    if not user:
+        return goto_login()
+    q = db.query(Knowledge)
+    if scope in ("project", "role"):
+        q = q.filter(Knowledge.scope == scope)
+    if not show_mock:
+        q = q.filter(Knowledge.source != "mock")
+    rows = q.order_by(Knowledge.id.desc()).limit(200).all()
+    cards = []
+    for k in rows:
+        proj = db.query(Project).filter(Project.id == k.project_id).first() if k.project_id else None
+        where = esc(proj.name) if proj else (esc(_role_display(k.role)) if k.role else "—")
+        sc = "项目" if k.scope == "project" else "岗位"
+        color = {"real": "#27ae60", "mock": "#e67e22", "manual": "#2980b9", "mixed": "#8e44ad"}.get(k.source, "#95a5a6")
+        cards.append(
+            f'<div class="card" style="border-left:4px solid {color}">'
+            f'<div class="row"><b>{esc(k.title)}</b>'
+            f'<span class="badge" style="background:{color}">{esc(SOURCE_TEXT.get(k.source, k.source))}</span></div>'
+            f'<div class="meta"><span>{sc} · {where}</span><span>置信 {k.confidence}</span>'
+            f'<span>被引用 {k.hits} 次</span><span>标签 {esc((k.tags or "")[:40])}</span></div>'
+            f'<pre style="white-space:pre-wrap;margin:8px 0 0;font-size:13px">{esc((k.content or "")[:600])}</pre>'
+            f'<form method="post" action="/knowledge/{k.id}/delete" style="margin-top:8px"'
+            f' onsubmit="return confirm(\'删掉这条记忆？\')"><button class="btn btn-red btn-sm">删除</button></form>'
+            f'</div>')
+    tabs = (f'<a class="btn btn-sm{" btn-green" if not scope else ""}" href="/knowledge">全部</a> '
+            f'<a class="btn btn-sm{" btn-green" if scope == "project" else ""}" href="/knowledge?scope=project">项目记忆</a> '
+            f'<a class="btn btn-sm{" btn-green" if scope == "role" else ""}" href="/knowledge?scope=role">岗位记忆</a> '
+            f'<a class="btn btn-sm{" btn-green" if show_mock else ""}" href="/knowledge?show_mock=1">含假端点</a>')
+    form = ('<div class="card"><h3>手动记一条</h3>'
+            '<form method="post" action="/knowledge">'
+            '<label style="display:block;margin:8px 0 4px">范围</label>'
+            '<select name="scope" style="width:100%;padding:10px;border:1px solid #ccd;border-radius:8px">'
+            '<option value="project">项目记忆（这个项目踩过什么坑）</option>'
+            '<option value="role">岗位记忆（这个岗位擅长什么）</option></select>'
+            '<label style="display:block;margin:8px 0 4px">项目（项目记忆用）</label>'
+            '<select name="project_id" style="width:100%;padding:10px;border:1px solid #ccd;border-radius:8px">'
+            '<option value="0">—</option>'
+            + "".join(f'<option value="{pp.id}">{esc(pp.name)}</option>'
+                      for pp in db.query(Project).all())
+            + '</select>'
+            '<label style="display:block;margin:8px 0 4px">岗位（岗位记忆用）</label>'
+            '<select name="role" style="width:100%;padding:10px;border:1px solid #ccd;border-radius:8px">'
+            '<option value="">—</option>'
+            + "".join(f'<option value="{r}">{esc(_role_display(r))}</option>'
+                      for r, _, _ in DISPATCH_PLAN)
+            + '</select>'
+            '<label style="display:block;margin:8px 0 4px">标题</label>'
+            '<input name="title" required style="width:100%;padding:10px;border:1px solid #ccd;border-radius:8px">'
+            '<label style="display:block;margin:8px 0 4px">正文</label>'
+            '<textarea name="content" rows="4" style="width:100%;padding:10px;border:1px solid #ccd;border-radius:8px"></textarea>'
+            '<button class="btn btn-green" style="width:100%;margin-top:12px">写入</button></form></div>')
+    head = ('<div class="card"><h2>记忆</h2>'
+            '<p class="muted">两条口径分开存：<b>项目记忆</b>答"这个项目踩过什么坑"，'
+            '<b>岗位记忆</b>答"这个岗位擅长什么"。'
+            '带「假端点」标记的是用假 AI 跑出来的验证数据，默认不展示、也不会被推荐 —— 当真经验会把人带偏。</p>'
+            f'<div style="display:flex;gap:8px;flex-wrap:wrap">{tabs}</div></div>')
+    body = head + form + ("".join(cards) if cards else '<div class="card muted">还没有记忆。</div>')
+    return render("记忆", body, user, notice_from(request), "/knowledge")
+
+
+@app.post("/knowledge")
+async def knowledge_create(request: Request, db: Session = Depends(get_db)):
+    user = get_user_optional(request, db)
+    if not user:
+        return goto_login()
+    form = await request.form()
+    scope = (form.get("scope") or "project").strip()
+    title = (form.get("title") or "").strip()
+    content = (form.get("content") or "").strip()
+    if not title:
+        return RedirectResponse("/knowledge?err=标题不能为空", status_code=303)
+    pid = 0
+    try:
+        pid = int(form.get("project_id") or 0)
+    except ValueError:
+        pid = 0
+    role = (form.get("role") or "").strip()
+    if scope == "project" and not pid:
+        return RedirectResponse("/knowledge?err=项目记忆必须选项目", status_code=303)
+    if scope == "role" and not role:
+        return RedirectResponse("/knowledge?err=岗位记忆必须选岗位", status_code=303)
+    remember(db, scope=scope, title=title, content=content,
+             project_id=pid or None, role=role, source="manual", confidence=85)
+    audit(db, user, "写记忆", "knowledge", None, f"{scope} {title[:40]}", request)
+    log_message(db, "记忆", f"人工写入一条{('项目' if scope == 'project' else '岗位')}记忆：{title[:40]}", user)
+    db.commit()
+    return RedirectResponse("/knowledge?ok=已写入", status_code=303)
+
+
+@app.post("/knowledge/{kid}/delete")
+async def knowledge_delete(request: Request, kid: int, db: Session = Depends(get_db)):
+    user = get_user_optional(request, db)
+    if not user or not is_admin(user):
+        raise HTTPException(status_code=403, detail="只有管理员能删记忆")
+    k = db.query(Knowledge).filter(Knowledge.id == kid).first()
+    if not k:
+        return RedirectResponse("/knowledge?err=记录不存在", status_code=303)
+    title = k.title
+    db.delete(k)
+    audit(db, user, "删记忆", "knowledge", kid, title[:40], request)
+    db.commit()
+    return RedirectResponse("/knowledge?ok=已删除", status_code=303)
+
+
+@app.get("/api/knowledge")
+async def api_knowledge(request: Request, db: Session = Depends(get_db),
+                        scope: str = "", show_mock: int = 0):
+    user = get_user_optional(request, db)
+    if not user:
+        raise HTTPException(status_code=401, detail="请先登录")
+    q = db.query(Knowledge)
+    if scope in ("project", "role"):
+        q = q.filter(Knowledge.scope == scope)
+    if not show_mock:
+        q = q.filter(Knowledge.source != "mock")
+    rows = q.order_by(Knowledge.id.desc()).limit(300).all()
+    return {"count": len(rows),
+            "items": [{"id": k.id, "scope": k.scope, "role": k.role, "project_id": k.project_id,
+                       "title": k.title, "content": k.content, "tags": k.tags, "source": k.source,
+                       "confidence": k.confidence, "hits": k.hits} for k in rows]}
+
+
+@app.get("/api/knowledge/suggest")
+async def api_knowledge_suggest(request: Request, db: Session = Depends(get_db),
+                                q: str = "", project_id: int = 0, include_mock: int = 0):
+    """新任务/新项目开写之前问一句「以前有没有类似的坑」。纯关键词召回，不花 token。"""
+    user = get_user_optional(request, db)
+    if not user:
+        raise HTTPException(status_code=401, detail="请先登录")
+    items = suggest_knowledge(db, q, project_id or None, limit=8, include_mock=bool(include_mock))
+    return {"query": q, "count": len(items), "items": items}
 
 
 @app.get("/tools", response_class=HTMLResponse)
@@ -4227,7 +4632,22 @@ def projects_page(request: Request, db: Session = Depends(get_db)):
                  '<p class="muted">把项目包 JSON 传上来就能建；或者直接问我要一个。</p></div>')
     admin_box = ""
     if is_admin(me):
+        tpl_opts = "".join(
+            f'<option value="{esc(t.code)}">{esc(t.name)} — {esc((t.desc or "")[:40])}</option>'
+            for t in db.query(ProjectTemplate).all())
         admin_box = (
+            '<div class="card"><h3>从模板新建（管理员）</h3>'
+            '<p class="muted">模板自带 brief、纪律与例程，建完就能派活。</p>'
+            '<form method="post" action="/projects/from-template">'
+            '<select name="template" style="width:100%;padding:10px;border:1px solid #ccd;border-radius:8px">'
+            + (tpl_opts or '<option value="">（没有模板）</option>') +
+            '</select>'
+            '<input name="name" required placeholder="项目名，如 我的第二个 App" '
+            'style="width:100%;padding:10px;margin-top:8px;border:1px solid #ccd;border-radius:8px">'
+            '<input name="code" placeholder="代号（留空自动生成）" '
+            'style="width:100%;padding:10px;margin-top:8px;border:1px solid #ccd;border-radius:8px">'
+            '<button class="btn btn-green" type="submit" style="width:100%;margin-top:10px">用这个模板建</button>'
+            '</form></div>'
             '<div class="card"><h3>导入项目包（管理员）</h3>'
             '<p class="muted">选一个 .json 项目包，同代号会整包覆盖（含资料）。上限 20MB。</p>'
             '<form method="post" action="/admin/projects/import" enctype="multipart/form-data">'
@@ -4285,8 +4705,30 @@ def project_detail(project_id: int, request: Request, db: Session = Depends(get_
                 if task_rows else '<p class="muted">这个项目下还没有任务。</p>')
     admin_ops = ""
     if is_admin(me) and not p.is_primary:
-        admin_ops = (f'<form method="post" action="/projects/{p.id}/primary">'
-                     f'<button class="btn" type="submit">设为主项目</button></form>')
+        admin_ops = (f'<form method="post" action="/projects/{p.id}/primary" style="display:inline">'
+                     f'<button class="btn" type="submit">设为主项目</button></form> ')
+    if is_admin(me) and p.status == "active":
+        admin_ops += (f'<form method="post" action="/projects/{p.id}/archive" style="display:inline"'
+                      f' onsubmit="return confirm(\'归档会把已完成任务的结论沉淀成一条项目记忆，之后不再出现在活跃列表。继续？\')">'
+                      f'<button class="btn btn-ghost" type="submit">归档并沉淀经验</button></form>')
+    sugg = suggest_knowledge(db, p.name + " " + (p.brief or ""), project_id=p.id, limit=4)
+    if sugg:
+        lih = "".join(
+            f'<li style="margin:6px 0"><b>{esc(x["title"])}</b>'
+            f' <span class="muted">（{esc(SOURCE_TEXT.get(x["source"], x["source"]))} · 命中 {x["matched"]}）</span><br>'
+            f'<span class="muted" style="font-size:13px">{esc((x["content"] or "")[:160])}</span></li>'
+            for x in sugg)
+        exp_box = f'<div class="card" style="border-left:4px solid #2980b9"><h3>相关经验</h3><ul style="margin:0;padding-left:20px">{lih}</ul></div>'
+    else:
+        exp_box = ('<div class="card"><h3>相关经验</h3>'
+                   '<p class="muted">还没有可推荐的记忆。项目归档或人工写一条后会出现在这里。</p></div>')
+    rs = (db.query(Routine).filter(Routine.project_id == p.id)
+          .order_by(Routine.at_time.asc()).all())
+    rt_box = ("".join(
+        f'<p style="margin:6px 0"><b>{esc(r.at_time)}</b> {esc(r.name)}'
+        f' <span class="muted">· {esc(("平台自算" if r.executor else "等外部回填"))}'
+        f' · 宽限 {r.grace_minutes} 分</span></p>' for r in rs)
+        if rs else '<p class="muted">这个项目还没有例程。</p>')
     body = (
         f'<h2>{esc(p.name)} {" " + PRIMARY_BADGE if p.is_primary else ""}</h2>'
         f'<p class="muted">代号 {esc(p.code)} · {"启用" if p.status == "active" else "已归档"}'
@@ -4297,8 +4739,10 @@ def project_detail(project_id: int, request: Request, db: Session = Depends(get_
         f'<div class="card"><h3>纪律与约束</h3>'
         f'<pre style="white-space:pre-wrap;word-break:break-word;margin:0">{esc(p.rules or "（未填写）")}</pre></div>'
         f'{admin_ops}'
+        f'{exp_box}'
         f'<div class="card"><h3>资料（{len(docs)}）</h3>{doc_html}</div>'
         f'<div class="card"><h3>项目下的任务</h3>{task_box}</div>'
+        f'<div class="card"><h3>例程（{len(rs)}）</h3>{rt_box}</div>'
     )
     return HTMLResponse(render(p.name, body, me, active="/projects", unread=unread_count(db, me)))
 
@@ -4317,6 +4761,46 @@ def set_primary_project(project_id: int, request: Request, db: Session = Depends
     audit(db, me, "设为主项目", "project", p.id, f"{p.name}（{p.code}）", request)
     db.commit()
     return RedirectResponse("/projects", status_code=303)
+
+
+@app.post("/projects/from-template")
+async def project_from_template(request: Request, db: Session = Depends(get_db)):
+    """v3.13（6.1）：选个模板、给个名字，项目骨架就出来了 —— 不用每次从空白写纪律。"""
+    user = get_user_optional(request, db)
+    if not user or not is_admin(user):
+        return RedirectResponse("/login", status_code=303)
+    form = await request.form()
+    tcode = (form.get("template") or "").strip()
+    name = (form.get("name") or "").strip()
+    pcode = (form.get("code") or "").strip() or "p" + secrets.token_hex(3)
+    tpl = db.query(ProjectTemplate).filter(ProjectTemplate.code == tcode).first()
+    if not tpl:
+        return RedirectResponse("/projects?err=模板不存在", status_code=303)
+    if not name:
+        return RedirectResponse("/projects?err=项目名不能为空", status_code=303)
+    p = create_project_from_template(db, tpl, name, pcode)
+    audit(db, user, "从模板建项目", "project", p.id, f"{tpl.name} → {name}", request)
+    log_message(db, "项目", f"按模板「{tpl.name}」新建项目「{name}」（代号 {pcode}），纪律与例程已就位。", user)
+    db.commit()
+    return RedirectResponse(f"/projects/{p.id}", status_code=303)
+
+
+@app.post("/projects/{project_id}/archive")
+async def project_archive(request: Request, project_id: int, db: Session = Depends(get_db)):
+    """归档项目并沉淀一条项目记忆（6.2）。归档 = 这个项目的事暂时结束，但经验要留下。"""
+    user = get_user_optional(request, db)
+    if not user or not is_admin(user):
+        return RedirectResponse("/login", status_code=303)
+    p = db.query(Project).filter(Project.id == project_id).first()
+    if not p:
+        raise HTTPException(status_code=404, detail="项目不存在")
+    p.status = "archived"
+    p.is_primary = False
+    db.commit()
+    n = settle_project_memory(db, p)
+    audit(db, user, "归档项目", "project", p.id, f"{p.name}，沉淀 {n} 条记忆", request)
+    db.commit()
+    return RedirectResponse("/knowledge?ok=已归档并沉淀", status_code=303)
 
 
 @app.post("/admin/projects/import")
