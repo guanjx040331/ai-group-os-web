@@ -37,7 +37,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ai as ai_engine
 
 # --------------------------------------------------------------------------- 配置
-APP_VERSION = "v3.18"
+APP_VERSION = "v3.19"
 
 # ---- 派发并发上限：防"点十下发四十次调用"把预算烧穿 ----
 # 同时最多跑几个任务；多出来的排队等前面跑完（不是拒绝，也不是静默丢弃）
@@ -112,7 +112,9 @@ if DATABASE_URL.startswith("postgres://"):
     DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql://", 1)
 
 IS_SQLITE = DATABASE_URL.startswith("sqlite")
-_connect_args = {"check_same_thread": False} if IS_SQLITE else {}
+# v3.19：AI 流水线在后台线程写库，前台请求也在写。SQLite 默认遇到锁直接报
+# "database is locked"，表现就是派发失败、状态卡住。这里加 busy timeout，并在启动时开 WAL。
+_connect_args = ({"check_same_thread": False, "timeout": 30} if IS_SQLITE else {})
 
 
 def _sqlite_path() -> Optional[str]:
@@ -943,6 +945,14 @@ def init_db():
     Base.metadata.create_all(bind=engine)
     db = SessionLocal()
     try:
+        if IS_SQLITE:
+            # v3.19：WAL 让读写不互相堵，后台跑 AI 时前台页面不会被锁住
+            try:
+                db.execute(text("PRAGMA journal_mode=WAL"))
+                db.execute(text("PRAGMA synchronous=NORMAL"))
+                db.commit()
+            except Exception as e:
+                print(f"⚠️  未能开启 SQLite WAL：{type(e).__name__}")
         migrate_schema(db)
         admin = db.query(User).filter(User.username == "admin").first()
         if not admin:
@@ -2168,7 +2178,7 @@ async def task_detail(request: Request, task_id: int, db: Session = Depends(get_
                          f'⏳ 已排队：并发上限 {AI_MAX_CONCURRENT_TASKS} 个任务，前面跑完自动开始。</div>')
     elif task.id in PIPELINE_RUNNING and not task.circuit_open_at:
         action_block += (f'<div class="flash" style="background:#eafaf1;border-color:#a8dfc1;color:#1e6b45">'
-                         f'🤖 AI 正在执行，页面每 4 秒自动刷新。</div>')
+                         f'🤖 AI 正在执行，页面每 8 秒自动刷新（切到后台就停）。</div>')
 
     auto_refresh = ""
     running = task.id in PIPELINE_RUNNING or task.id in PIPELINE_WAITING or any(x.status == "in_progress" for x in subs) or (
@@ -3248,13 +3258,25 @@ async def dispatch_task(task_id: int, request: Request, bg: BackgroundTasks,
             return JSONResponse({"message": "Task already dispatched", "created": 0})
 
     created = 0
-    for role, sub_title, sub_desc in DISPATCH_PLAN:
-        exists = db.query(SubTask).filter(SubTask.task_id == task_id, SubTask.title == sub_title).first()
-        if exists:
-            continue
-        db.add(SubTask(task_id=task_id, title=sub_title, description=sub_desc,
-                       assigned_to=agents[role].id, status="pending"))
-        created += 1
+    try:
+        for role, sub_title, sub_desc in DISPATCH_PLAN:
+            exists = db.query(SubTask).filter(SubTask.task_id == task_id, SubTask.title == sub_title).first()
+            if exists:
+                continue
+            db.add(SubTask(task_id=task_id, title=sub_title, description=sub_desc,
+                           assigned_to=agents[role].id, status="pending"))
+            created += 1
+        db.flush()
+    except Exception as e:
+        # v3.19：建子任务只要出错，状态必须退回 pending，否则又变成一个点不动的半截任务
+        db.rollback()
+        db.query(Task).filter(Task.id == task_id).update({Task.status: "pending"}, synchronize_session=False)
+        db.commit()
+        log_message(db, "派发失败",
+                    f"任务「{task.title}」建子任务时出错：{type(e).__name__}: {str(e)[:120]}。状态已退回待处理。",
+                    user, task_id)
+        db.commit()
+        raise HTTPException(status_code=500, detail=f"派发失败：{type(e).__name__}（状态已退回待处理，可直接重试）")
     if created == 0 and not repair:
         # 状态已抢先改成 dispatched 但一个子任务都没建出来：回滚状态，别留半截
         db.rollback()
