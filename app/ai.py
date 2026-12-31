@@ -279,8 +279,46 @@ def _clip(text: str) -> str:
     return text
 
 
-async def chat(name: str, prompt: str, system: str = "你是一个严谨的软件工程助手。") -> str:
-    """统一入口：返回纯文本，失败抛 AIError（消息可直接展示给人）。"""
+def estimate_tokens(text: str) -> int:
+    """没有 usage 时的兜底估算：中文约 1 字 ≈ 1 token，英文约 4 字符 ≈ 1 token。
+    这里取偏保守的 len/2 + 1，宁可高估也不能低估（低估会让预算失控）。"""
+    return max(1, int(len(text or "") / 2) + 1)
+
+
+def _fill_usage(out: dict, data: dict, kind: str, prompt: str, answer: str) -> None:
+    """把各家返回里的 token 用量统一填成 prompt/completion/total。
+    拿不到就按字符估算 —— 记账可以粗，但不能没有。"""
+    p = c = None
+    try:
+        if kind == "openai":
+            u = data.get("usage") or {}
+            p, c = u.get("prompt_tokens"), u.get("completion_tokens")
+        elif kind == "claude":
+            u = data.get("usage") or {}
+            p, c = u.get("input_tokens"), u.get("output_tokens")
+        elif kind == "gemini":
+            u = data.get("usageMetadata") or {}
+            p, c = u.get("promptTokenCount"), u.get("candidateTokenCount")
+        elif kind == "wenxin":
+            u = data.get("usage") or {}
+            p, c = u.get("prompt_tokens"), u.get("completion_tokens")
+    except Exception:
+        p = c = None
+    if not isinstance(p, int) or not isinstance(c, int):
+        p, c = estimate_tokens(prompt), estimate_tokens(answer)
+    out["prompt_tokens"] = int(p)
+    out["completion_tokens"] = int(c)
+    out["total_tokens"] = int(p) + int(c)
+    out["estimated"] = False if (data.get("usage") or data.get("usageMetadata")) else True
+
+
+async def chat(name: str, prompt: str, system: str = "你是一个严谨的软件工程助手。",
+               usage_out: dict | None = None) -> str:
+    """统一入口：返回纯文本，失败抛 AIError（消息可直接展示给人）。
+
+    usage_out：v3.11 新增。传一个 dict 进来，成功时会被填上 prompt/completion/total tokens，
+    用于预算记账（Phase 3.1）。不传则行为与旧版完全一致 —— 老调用方一行都不用改。
+    """
     s = spec(name)
     key = api_key(name)
     if not key:
@@ -300,9 +338,12 @@ async def chat(name: str, prompt: str, system: str = "你是一个严谨的软�
                 )
                 data = _json_or_error(r, name)
                 try:
-                    return _clip(data["choices"][0]["message"]["content"])
+                    answer = data["choices"][0]["message"]["content"]
                 except (KeyError, IndexError, TypeError):
                     raise AIError(f"{s['display']} 返回格式异常：{str(data)[:180]}")
+                if usage_out is not None:
+                    _fill_usage(usage_out, data, kind, prompt, answer)
+                return _clip(answer)
 
             if kind == "claude":
                 r = await client.post(
@@ -314,9 +355,12 @@ async def chat(name: str, prompt: str, system: str = "你是一个严谨的软�
                 )
                 data = _json_or_error(r, name)
                 try:
-                    return _clip(data["content"][0]["text"])
+                    answer = data["content"][0]["text"]
                 except (KeyError, IndexError, TypeError):
                     raise AIError(f"{s['display']} 返回格式异常：{str(data)[:180]}")
+                if usage_out is not None:
+                    _fill_usage(usage_out, data, kind, prompt, answer)
+                return _clip(answer)
 
             if kind == "gemini":
                 r = await client.post(
@@ -325,9 +369,12 @@ async def chat(name: str, prompt: str, system: str = "你是一个严谨的软�
                 )
                 data = _json_or_error(r, name)
                 try:
-                    return _clip(data["candidates"][0]["content"]["parts"][0]["text"])
+                    answer = data["candidates"][0]["content"]["parts"][0]["text"]
                 except (KeyError, IndexError, TypeError):
                     raise AIError(f"{s['display']} 返回格式异常：{str(data)[:180]}")
+                if usage_out is not None:
+                    _fill_usage(usage_out, data, kind, prompt, answer)
+                return _clip(answer)
 
             if kind == "wenxin":
                 r = await client.post(
@@ -339,6 +386,8 @@ async def chat(name: str, prompt: str, system: str = "你是一个严谨的软�
                 data = _json_or_error(r, name)
                 if "result" not in data:
                     raise AIError(f"{s['display']} 返回异常：{data.get('error_msg') or str(data)[:180]}")
+                if usage_out is not None:
+                    _fill_usage(usage_out, data, kind, prompt, data["result"])
                 return _clip(data["result"])
 
             raise AIError(f"{s['display']} 适配类型 {kind} 未实现")

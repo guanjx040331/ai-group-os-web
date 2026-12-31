@@ -10,7 +10,7 @@ AI Group OS · v3.2
 from fastapi import FastAPI, Request, Depends, HTTPException
 from fastapi.responses import HTMLResponse, RedirectResponse, JSONResponse, StreamingResponse
 from sqlalchemy import (create_engine, Column, Integer, String, Text, DateTime, ForeignKey, text,
-                        Boolean, Float)
+                        Boolean, Float, func, or_)
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import sessionmaker, Session, relationship
 from datetime import datetime, timedelta
@@ -36,7 +36,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ai as ai_engine
 
 # --------------------------------------------------------------------------- 配置
-APP_VERSION = "v3.10"
+APP_VERSION = "v3.11"
 
 # ---- 派发并发上限：防"点十下发四十次调用"把预算烧穿 ----
 # 同时最多跑几个任务；多出来的排队等前面跑完（不是拒绝，也不是静默丢弃）
@@ -44,6 +44,22 @@ AI_MAX_CONCURRENT_TASKS = max(1, int(os.getenv("AI_MAX_CONCURRENT_TASKS", "2") o
 _pipeline_sem = None          # 懒创建，绑在当前事件循环上
 PIPELINE_RUNNING: set = set() # 正在调 AI 的任务 id
 PIPELINE_WAITING: set = set() # 已排队未开跑的任务 id
+
+
+# v3.11：讨论模式会让同一任务内的多个岗位同时开口，单任务的串行保护在这里不适用，
+# 所以要另有一道"进程内同时在飞的 AI 请求"闸门 —— 免费额度被 429 一次就是半小时白等。
+try:
+    AI_MAX_CONCURRENT_CALLS = max(1, int(os.getenv("AI_MAX_CONCURRENT_CALLS") or AI_MAX_CONCURRENT_TASKS))
+except ValueError:
+    AI_MAX_CONCURRENT_CALLS = max(1, AI_MAX_CONCURRENT_TASKS)
+_call_sem = None
+
+
+def call_semaphore():
+    global _call_sem
+    if _call_sem is None:
+        _call_sem = asyncio.Semaphore(AI_MAX_CONCURRENT_CALLS)
+    return _call_sem
 
 
 def pipeline_semaphore():
@@ -75,6 +91,16 @@ TIMEOUT_SWEEP_SEC = max(30, _env_int("TIMEOUT_SWEEP_SECONDS", 300))
 # v3.9 例程：到点自动建单。北京时间为准；服务重启后最多补建 ROUTINE_MAX_LATE 分钟内的作业。
 ROUTINE_TICK_SEC = max(10, _env_int("ROUTINE_TICK_SECONDS", 30))
 ROUTINE_MAX_LATE_MIN = _env_int("ROUTINE_MAX_LATE_MINUTES", 240)
+
+# ---- v3.11 预算与熔断（Phase 3）----
+# 月度 token 硬顶：0 = 不限。超了直接拒绝新的派发/讨论，已跑完的照常收尾。
+MONTHLY_TOKEN_BUDGET = max(0, _env_int("MONTHLY_TOKEN_BUDGET", 0))
+# 财务岗单步上限：财务自己也不能无限花（一张成本表不该吃掉半本预算）
+FINANCE_MAX_TOKENS = max(200, _env_int("FINANCE_MAX_TOKENS", 4000))
+# 讨论协议：最多几轮"理解→争议→共识"，超过由平台主持人直接定稿
+MAX_DISCUSS_ROUNDS = max(1, _env_int("MAX_DISCUSS_ROUNDS", 2))
+# 熔断：同一任务连续失败几次就停下等人（不烧钱硬跑）
+TASK_FAIL_STREAK_LIMIT = max(1, _env_int("TASK_FAIL_STREAK_LIMIT", 3))
 
 
 LEGACY_DEFAULT_SECRET = "your-secret-key-here-change-in-production"
@@ -266,6 +292,10 @@ class Task(Base):
     # v3.9：由哪条例程自动建成（为空=人建的）
     routine_id = Column(Integer, ForeignKey("routines.id"), nullable=True)
     run_date = Column(String, default="")
+    # v3.11：走流水线还是走讨论（pipeline / discussion）；熔断用连续失败计数
+    mode = Column(String, default="pipeline")
+    fail_streak = Column(Integer, default=0)
+    circuit_open_at = Column(DateTime, nullable=True)   # 非空=已熔断，等人手动放行
     creator = relationship("User", back_populates="tasks")
     subtasks = relationship("SubTask", back_populates="task", cascade="all, delete-orphan")
 
@@ -379,6 +409,37 @@ class WatchItem(Base):
     symbol = Column(String, index=True)
     name = Column(String, default="")
     enabled = Column(Boolean, default=True)
+
+
+class Discussion(Base):
+    """v3.11：共享黑板。多岗位讨论时每条发言落一行，AI 与人都读它，不再靠"前序产出"串成一串。
+    visibility 是岗位频道隔离：public 大家可见；role:xxx 只有该岗位与主持人可见。"""
+    __tablename__ = "discussions"
+    id = Column(Integer, primary_key=True, index=True)
+    project_id = Column(Integer, ForeignKey("projects.id"), nullable=True, index=True)
+    task_id = Column(Integer, ForeignKey("tasks.id"), nullable=True, index=True)
+    round_no = Column(Integer, default=1)          # 第几轮
+    stage = Column(String, default="understand")   # understand / debate / consensus / final
+    speaker = Column(String, default="")           # 岗位 role，或 platform（主持人）
+    content = Column(Text, default="")
+    visibility = Column(String, default="public")  # public / role:developer ...
+    decided_by = Column(String, default="")        # final 段：platform=平台裁决，否则 AI
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class TokenUsage(Base):
+    """v3.11：token 流水。每次 AI 调用一行，预算按它算，不给"大致花了多少"留口子。"""
+    __tablename__ = "token_usage"
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=True)
+    task_id = Column(Integer, ForeignKey("tasks.id"), nullable=True, index=True)
+    engine = Column(String, default="")
+    step = Column(String, default="")
+    prompt_tokens = Column(Integer, default=0)
+    completion_tokens = Column(Integer, default=0)
+    total_tokens = Column(Integer, default=0)
+    estimated = Column(Boolean, default=False)     # 接口没给 usage 时按字符估算，标记出来
+    created_at = Column(DateTime, default=datetime.utcnow, index=True)
 
 
 class AuditLog(Base):
@@ -714,7 +775,7 @@ __BODY__
 </html>"""
 
 NAV_ITEMS = [("/", "首页"), ("/projects", "项目"), ("/routines", "例程"), ("/agents", "AI 员工"), ("/tasks", "任务"),
-             ("/board", "看板"), ("/stats", "统计"), ("/messages", "消息")]
+             ("/board", "看板"), ("/stats", "统计"), ("/usage", "用量"), ("/messages", "消息")]
 
 
 def render(title: str, body: str, user: Optional[User] = None, notice: str = "", active: str = "",
@@ -758,7 +819,9 @@ REQUIRED_COLUMNS = {
     "projects": [("webhook_token", "TEXT")],
     "routines": [("executor", "TEXT")],
     "tasks": [("result", "TEXT"), ("completed_at", "DATETIME"), ("timeout_notified_at", "DATETIME"),
-              ("project_id", "INTEGER"), ("routine_id", "INTEGER"), ("run_date", "TEXT")],
+              ("project_id", "INTEGER"), ("routine_id", "INTEGER"), ("run_date", "TEXT"),
+              ("mode", "TEXT DEFAULT 'pipeline'"), ("fail_streak", "INTEGER DEFAULT 0"),
+              ("circuit_open_at", "DATETIME")],
     "subtasks": [
         ("error_message", "TEXT"),
         ("started_at", "DATETIME"),
@@ -1379,6 +1442,10 @@ async def healthz(db: Session = Depends(get_db)):
         "watchlist": db.query(WatchItem).count(),
         "quotes": db.query(Quote).count(),
         "routines": db.query(Routine).count(),
+        "discussions": db.query(Discussion).count(),
+        "token_usage": db.query(TokenUsage).count(),
+        "month_tokens": month_usage_total(db),
+        "month_budget": MONTHLY_TOKEN_BUDGET,
         "project_docs": db.query(ProjectDoc).count(),
         "primary_project": (_primary_project(db).name if _primary_project(db) else ""),
         "ai_engines": len(ai_engine.SPECS),
@@ -1827,7 +1894,11 @@ async def task_detail(request: Request, task_id: int, db: Session = Depends(get_
     if task.status == "pending":
         action_block = (
             '<button id="dispatchBtn" class="btn btn-green" style="width:100%" '
-            'onclick="act(\'/tasks/' + str(task.id) + '/dispatch\')">🚀 分发给 AI 执行</button>'
+            'onclick="act(\'/tasks/' + str(task.id) + '/dispatch\')">🚀 分发给 AI 执行（流水线）</button>'
+            '<button class="btn btn-ghost" style="width:100%;margin-top:8px" '
+            'onclick="act(\'/tasks/' + str(task.id) + '/discuss\')">💬 开始讨论（各岗位上黑板，平台定稿）</button>'
+            '<p class="muted" style="font-size:13px;margin-top:6px">两条路二选一：流水线是 5 步顺次产出；'
+            '讨论是多岗位互相挑毛病，最后由平台按规则定稿。同一个任务不能两条都走。</p>'
         )
     elif task.status == "completed":
         action_block = '<div class="flash ok">✅ 任务已完成，子任务产出已汇总到任务结果</div>'
@@ -1866,6 +1937,21 @@ async def task_detail(request: Request, task_id: int, db: Session = Depends(get_
           <div class="result" style="background:#f7fbf8;border:1px dashed #b7ddc7;padding:14px;border-radius:8px;white-space:pre-wrap;line-height:1.8;color:#333">{esc(task.result)}</div>
         </div>
         """
+
+    if task.circuit_open_at:
+        stamp = task.circuit_open_at.strftime("%m-%d %H:%M")
+        action_block = (
+            f'<div class="flash" style="background:#fdecea;border-color:#f0a8a2;color:#a3281c">'
+            f'⛔ 已熔断（{stamp}）：连续失败 {task.fail_streak} 次，达阈值 {TASK_FAIL_STREAK_LIMIT}，自动执行已停。'
+            f'查完原因再放行。</div>'
+            f'<button class="btn btn-green" style="width:100%;margin-top:10px" '
+            f'onclick="act(\'/tasks/{task.id}/circuit-reset\')">🔓 放行（清零失败计数）</button>'
+        ) + action_block
+
+    disc_n = db.query(Discussion).filter(Discussion.task_id == task.id).count()
+    if disc_n:
+        action_block += (f'<div style="margin-top:10px"><a class="btn btn-ghost btn-sm" '
+                         f'href="/tasks/{task.id}/discuss">💬 查看讨论黑板（{disc_n} 条发言）</a></div>')
 
     if task.id in PIPELINE_WAITING:
         action_block += (f'<div class="flash" style="background:#eef3ff;border-color:#a9c2f0;color:#26467f">'
@@ -1997,6 +2083,12 @@ async def _run_pipeline_body(task_id: int):
         task = db.query(Task).filter(Task.id == task_id).first()
         if not task:
             return
+        if task.circuit_open_at:
+            log_message(db, "熔断拦截",
+                        f"任务「{task.title}」处于熔断状态，本次不自动执行；在任务页点「放行」后可继续。",
+                        _user(db, task.created_by), task_id)
+            db.commit()
+            return
         creator_id, task_title, task_desc = task.created_by, task.title, task.description
         project_ctx = _project_context(db, task)      # v3.8：把所属项目（默认主项目）的背景注入每一步提示
         order = [(x.id, x.title) for x in _subtask_sequence(db, task_id)]
@@ -2018,6 +2110,7 @@ async def _run_pipeline_body(task_id: int):
                      SubTask.error_message: msg}, synchronize_session=False)
                 log_message(db, "AI 失败", f"「{sub_title}」{msg}", _user(db, creator_id), task_id, sub_id)
                 db.commit()
+                bump_fail_streak(db, task_id, msg)
                 return
             display = ai_engine.SPECS.get(actual, {}).get("display", actual)
             planned_display = ai_engine.SPECS.get(planned, {}).get("display", planned)
@@ -2031,7 +2124,11 @@ async def _run_pipeline_body(task_id: int):
             db.commit()
 
             try:
-                text = await ai_engine.chat(actual, _ai_prompt_raw(task_title, task_desc, sub_title, prev, project_ctx))
+                usage = {}
+                text = await ai_engine.chat(actual, _ai_prompt_raw(task_title, task_desc, sub_title, prev, project_ctx),
+                                            usage_out=usage)
+                record_usage(db, task_id=task_id, user_id=creator_id, engine=actual, step=sub_title,
+                             usage=usage, cap=FINANCE_MAX_TOKENS if sub_title == "财务审核" else 0)
             except Exception as e:
                 msg = (str(e) if isinstance(e, ai_engine.AIError) else f"{type(e).__name__}: {e}")[:1000]
                 db.query(SubTask).filter(SubTask.id == sub_id).update(
@@ -2040,6 +2137,7 @@ async def _run_pipeline_body(task_id: int):
                 log_message(db, "AI 失败", f"「{sub_title}」调用 {display} 失败：{msg}",
                             _user(db, creator_id), task_id, sub_id)
                 db.commit()
+                bump_fail_streak(db, task_id, f"「{sub_title}」{msg}")
                 return
 
             db.query(SubTask).filter(SubTask.id == sub_id).update(
@@ -2054,6 +2152,7 @@ async def _run_pipeline_body(task_id: int):
         task = db.query(Task).filter(Task.id == task_id).first()
         if task:
             _maybe_complete_task(db, task, _user(db, creator_id))
+            reset_fail_streak(db, task_id)
     except Exception as e:
         print(f"⚠️  AI 流水线异常（task={task_id}）：{type(e).__name__}: {e}", file=sys.stderr)
     finally:
@@ -2073,6 +2172,276 @@ def _ai_prompt_raw(task_title: str, task_desc: str, sub_title: str, prev: list, 
         f"要求：{hint}\n"
         "只输出正文，不要复述指令，不要客套。中文回答，可用小标题与列表。"
     )
+
+
+# --------------------------------------------------------------------------- v3.11 token 记账与预算
+def month_usage_total(db: Session, when: Optional[datetime] = None) -> int:
+    """本月已花 token（按自然月，UTC）。预算按它卡。"""
+    now = when or datetime.utcnow()
+    start = datetime(now.year, now.month, 1)
+    end = datetime(now.year + (1 if now.month == 12 else 0), 1 if now.month == 12 else now.month + 1, 1)
+    row = (db.query(func.coalesce(func.sum(TokenUsage.total_tokens), 0))
+           .filter(TokenUsage.created_at >= start, TokenUsage.created_at < end).scalar())
+    return int(row or 0)
+
+
+def budget_status(db: Session) -> dict:
+    used = month_usage_total(db)
+    remain = None if not MONTHLY_TOKEN_BUDGET else max(0, MONTHLY_TOKEN_BUDGET - used)
+    return {"budget": MONTHLY_TOKEN_BUDGET, "used": used, "remain": remain,
+            "blocked": bool(MONTHLY_TOKEN_BUDGET and used >= MONTHLY_TOKEN_BUDGET)}
+
+
+def budget_block_reason(db: Session) -> str:
+    """超预算就返回一句人话，没超返回空串。调用方据此短路，不去发请求。"""
+    st = budget_status(db)
+    if not st["blocked"]:
+        return ""
+    return (f"本月 token 已用 {st['used']}，达到月度上限 {st['budget']}（MONTHLY_TOKEN_BUDGET）。"
+            "新的 AI 任务已拦下；把上限调高或下月自动恢复。")
+
+
+def record_usage(db: Session, *, task_id, user_id, engine, step, usage, cap: int = 0) -> int:
+    """一次调用记一行。usage 来自 ai_engine.chat(usage_out=...)。
+    cap>0 表示该步骤有单步上限（财务），超了照样记账但标出来 —— 账不能因为超限就不记。"""
+    total = int((usage or {}).get("total_tokens") or 0)
+    if total <= 0 and not usage:
+        return 0
+    row = TokenUsage(user_id=user_id, task_id=task_id, engine=engine or "", step=step or "",
+                     prompt_tokens=int((usage or {}).get("prompt_tokens") or 0),
+                     completion_tokens=int((usage or {}).get("completion_tokens") or 0),
+                     total_tokens=total, estimated=bool((usage or {}).get("estimated")))
+    db.add(row)
+    db.commit()
+    if cap and total > cap:
+        log_message(db, "预算告警",
+                    f"「{step}」这一步花了 {total} token，超过单步上限 {cap}（FINANCE_MAX_TOKENS）。已记账，下一步会收紧。",
+                    None, task_id)
+        db.commit()
+    return total
+
+
+def bump_fail_streak(db: Session, task_id: int, reason: str = "") -> None:
+    """v3.11 熔断：失败一次 +1，达到阈值就开闸，禁止继续自动跑。"""
+    t = db.query(Task).filter(Task.id == task_id).first()
+    if not t:
+        return
+    streak = int(t.fail_streak or 0) + 1
+    if streak >= TASK_FAIL_STREAK_LIMIT:
+        db.query(Task).filter(Task.id == task_id).update(
+            {Task.fail_streak: streak, Task.circuit_open_at: datetime.utcnow()},
+            synchronize_session=False)
+        db.commit()
+        log_message(db, "熔断",
+                    f"任务「{t.title}」连续失败 {streak} 次（阈值 {TASK_FAIL_STREAK_LIMIT}），已熔断停跑：{reason or '未说明'}。"
+                    "处理完问题后在任务页点「放行」再继续。", None, task_id)
+        db.commit()
+    else:
+        db.query(Task).filter(Task.id == task_id).update({Task.fail_streak: streak}, synchronize_session=False)
+        db.commit()
+
+
+def reset_fail_streak(db: Session, task_id: int) -> None:
+    db.query(Task).filter(Task.id == task_id).update(
+        {Task.fail_streak: 0, Task.circuit_open_at: None}, synchronize_session=False)
+    db.commit()
+
+
+# --------------------------------------------------------------------------- v3.11 共享黑板与讨论协议
+DISCUSS_STAGES = ("understand", "debate", "consensus")
+DISCUSS_STAGE_HINT = {
+    "understand": "用三条以内说清：这件事你要交付什么、你认为的验收口径、你最担心的一个点。不要复述任务原文。",
+    "debate": "针对别人已说的内容，只提「我不同意的一点」+「理由」+「如果按我的做法会怎样」。没有异议就明说『无异议』，不要为了说话而说话。",
+    "consensus": "给出你这一岗最终认的结论，用「结论」「边界」「交给谁」三段，每段不超过两行。",
+}
+
+
+def _role_display(role: str) -> str:
+    names = {"product_manager": "产品经理", "architect": "架构师", "developer": "开发工程师",
+             "tester": "测试工程师", "finance": "财务专员", "platform": "主持人（平台）"}
+    return names.get(role, role)
+
+
+def _channel_view(db: Session, task_id: int, role: str, limit: int = 10) -> str:
+    """岗位频道隔离（Phase 2.4）：我只看得见 public 的发言 + 点名给我的发言，
+    别人岗位频道里的细节我看不到。这就是"开发看代码、财务看钱，互不看细节"。"""
+    rows = (db.query(Discussion)
+            .filter(Discussion.task_id == task_id,
+                    or_(Discussion.visibility == "public",
+                        Discussion.visibility == f"role:{role}"))
+            .order_by(Discussion.id.asc()).all())
+    rows = rows[-limit:]
+    if not rows:
+        return "（黑板还是空的，你是第一个发言）"
+    out = []
+    for r in rows:
+        tag = "" if r.visibility == "public" else "（仅本岗可见）"
+        out.append(f"[第{r.round_no}轮·{r.stage}] {_role_display(r.speaker)}{tag}：{(r.content or '')[:600]}")
+    return "\n".join(out)
+
+
+def _discuss_prompt(task, project_ctx: str, role: str, stage: str, round_no: int, board: str) -> str:
+    head = (project_ctx + "\n\n") if project_ctx else ""
+    return (
+        head +
+        f"任务标题：{task.title}\n任务描述：{(task.description or '（无）')[:800]}\n\n"
+        f"你在这个任务里的岗位：{_role_display(role)}（{role}）。只管本岗该管的事，不要替别的岗位下结论。\n"
+        f"现在进行第 {round_no} 轮讨论，阶段：{stage}。\n\n"
+        f"你能看到的黑板（别人岗位的私下频道你看不到，这是规矩）：\n{board}\n\n"
+        f"本阶段要求：{DISCUSS_STAGE_HINT[stage]}\n"
+        "只输出正文，不要复述指令，不要客套。中文回答。"
+    )
+
+
+async def _discuss_once(db_factory, task_id: int, role: str, stage: str, round_no: int,
+                        provider_map: dict, project_ctx: str, task_title: str, task_desc: str) -> dict:
+    """一次发言。自己开短事务，不长期持有 ORM 对象（与流水线同样的纪律）。"""
+    db = db_factory()
+    try:
+        task = db.query(Task).filter(Task.id == task_id).first()
+        if not task:
+            return {"role": role, "ok": False, "text": "", "error": "任务已不存在"}
+        planned = provider_map.get(role) or "deepseek"
+        actual, fellback = ai_engine.pick(planned)
+        if not actual:
+            return {"role": role, "ok": False, "text": "", "error": "所有引擎都未配置密钥"}
+        board = _channel_view(db, task_id, role)
+        prompt = _discuss_prompt(task, project_ctx, role, stage, round_no, board)
+        usage = {}
+        try:
+            async with call_semaphore():        # 全局在飞请求上限，别一次把免费额度打穿
+                text = await ai_engine.chat(actual, prompt, usage_out=usage)
+        except Exception as e:
+            msg = (str(e) if isinstance(e, ai_engine.AIError) else f"{type(e).__name__}: {e}")[:500]
+            db.query(Task).filter(Task.id == task_id).update({Task.fail_streak: 0}, synchronize_session=False)
+            db.commit()
+            return {"role": role, "ok": False, "text": "", "error": msg, "engine": actual}
+        cap = FINANCE_MAX_TOKENS if role == "finance" else 0
+        record_usage(db, task_id=task_id, user_id=None, engine=actual,
+                     step=f"讨论·{stage}·{_role_display(role)}", usage=usage, cap=cap)
+        return {"role": role, "ok": True, "text": text, "engine": actual, "fellback": fellback,
+                "usage": usage}
+    finally:
+        db.close()
+
+
+async def run_discussion(task_id: int):
+    """v3.11 结构化讨论（Phase 2.3）：轮次制 理解 → 争议 → 共识 → 平台定稿。
+    每轮每岗各发一次言，全部落进 discussions 表；定稿由平台按规则合成，不是让 AI 自说自话。"""
+    PIPELINE_WAITING.add(task_id)
+    sem = pipeline_semaphore()
+    async with sem:
+        PIPELINE_WAITING.discard(task_id)
+        PIPELINE_RUNNING.add(task_id)
+        try:
+            await _run_discussion_body(task_id)
+        except Exception as e:
+            print(f"⚠️  讨论异常（task={task_id}）：{type(e).__name__}: {e}", file=sys.stderr)
+        finally:
+            PIPELINE_RUNNING.discard(task_id)
+
+
+async def _run_discussion_body(task_id: int):
+    db = SessionLocal()
+    try:
+        task = db.query(Task).filter(Task.id == task_id).first()
+        if not task:
+            return
+        project = _project_of_task(db, task)
+        project_id = project.id if project else None
+        project_ctx = _project_context(db, task)
+        task_title, task_desc = task.title, task.description
+
+        agents = {a.role: a for a in db.query(Agent).filter(Agent.status == "active").all()}
+        roles = [r for r, _, _ in DISPATCH_PLAN if r in agents]
+        missing = [r for r, _, _ in DISPATCH_PLAN if r not in agents]
+        if missing:
+            log_message(db, "讨论中止", f"缺少岗位：{', '.join(missing)}，讨论无法开始。", None, task_id)
+            db.commit()
+            return
+        provider_map = {r: ((agents[r].provider or None) or "deepseek") for r in roles}
+
+        rounds = MAX_DISCUSS_ROUNDS
+        aborted = ""
+        for round_no in range(1, rounds + 1):
+            for stage in DISCUSS_STAGES:
+                if stage == "consensus" and round_no < rounds:
+                    continue                     # 共识只在最后一轮收口
+                reason = budget_block_reason(db)
+                if reason:
+                    aborted = reason
+                    break
+                results = await asyncio.gather(*[
+                    _discuss_once(SessionLocal, task_id, r, stage, round_no, provider_map,
+                                  project_ctx, task_title, task_desc)
+                    for r in roles
+                ])
+                for res in results:
+                    if res["ok"]:
+                        vis = "public" if stage != "debate" else f"role:{res['role']}"
+                        db.add(Discussion(project_id=project_id, task_id=task_id, round_no=round_no,
+                                          stage=stage, speaker=res["role"],
+                                          content=res["text"], visibility=vis))
+                        tag = "" if vis == "public" else "（本岗频道）"
+                        log_message(db, "讨论", f"[第{round_no}轮·{stage}] {_role_display(res['role'])} 发言 {len(res['text'])} 字{tag}",
+                                    None, task_id)
+                    else:
+                        log_message(db, "讨论失败", f"[第{round_no}轮·{stage}] {_role_display(res['role'])} 未发言：{res.get('error')}",
+                                    None, task_id)
+                        bump_fail_streak(db, task_id, f"讨论 {stage} 失败：{res.get('error')}")
+                db.commit()
+                failed = [r for r in results if not r["ok"]]
+                if len(failed) == len(results):
+                    aborted = "本轮所有岗位都没能发言（多半是密钥/网络），讨论停下等人。"
+                    break
+            if aborted:
+                break
+
+        if aborted:
+            log_message(db, "讨论中止", aborted, None, task_id)
+            db.commit()
+            return
+
+        verdict = platform_verdict(db, task_id)
+        db.add(Discussion(project_id=project_id, task_id=task_id, round_no=rounds,
+                          stage="final", speaker="platform", content=verdict,
+                          visibility="public", decided_by="platform"))
+        log_message(db, "讨论定稿", "平台主持人已按规则合成定稿（方案以架构为准、成本以财务为准、验收以测试为准）。", None, task_id)
+        db.commit()
+        reset_fail_streak(db, task_id)
+        t = db.query(Task).filter(Task.id == task_id).first()
+        if t and t.status != "completed":
+            t.status = "completed"
+            t.completed_at = datetime.utcnow()
+            t.result = verdict
+            db.commit()
+    finally:
+        db.close()
+
+
+def platform_verdict(db: Session, task_id: int) -> str:
+    """主持人规则（Phase 2.5）：定稿权在平台手里，不在任何单个 AI 手里。
+    规则固定：方案取舍听架构，成本口径听财务，验收结论听测试，需求边界听产品；缺谁就写缺谁。"""
+    rows = (db.query(Discussion)
+            .filter(Discussion.task_id == task_id, Discussion.stage == "consensus")
+            .order_by(Discussion.id.asc()).all())
+    by_role = {}
+    for r in rows:
+        by_role[r.speaker] = (r.content or "").strip()      # 同一岗位多轮取最后一次
+    order = [("product_manager", "需求边界"), ("architect", "方案与取舍"),
+             ("developer", "实现路径"), ("tester", "验收结论"), ("finance", "成本与预算")]
+    parts = ["【平台定稿】（主持人按固定规则合成，不由单个岗位自定）"]
+    missing = []
+    for role, label in order:
+        text = by_role.get(role)
+        if text:
+            parts.append(f"— {label}（{_role_display(role)}）：{text[:600]}")
+        else:
+            missing.append(_role_display(role))
+    if missing:
+        parts.append(f"— 未给出结论的岗位：{'、'.join(missing)}（这部分按未决处理，不替它编。）")
+    parts.append("— 生效方式：以上按岗位分区取用；冲突时方案听架构、成本听财务、验收听测试。")
+    return "\n".join(parts)
 
 
 # --------------------------------------------------------------------------- v3.8 项目层
@@ -2137,6 +2506,11 @@ async def dispatch_task(task_id: int, request: Request, bg: BackgroundTasks,
         raise HTTPException(status_code=404, detail="任务不存在")
     if not can_access(user, task):
         raise HTTPException(status_code=403, detail="无权操作该任务")
+    if task.circuit_open_at:
+        raise HTTPException(status_code=423, detail="该任务已熔断（连续失败达阈值），先在任务页点「放行」")
+    reason = budget_block_reason(db)
+    if reason:
+        raise HTTPException(status_code=429, detail=reason)
     if task.status != "pending":
         return JSONResponse({"message": "Task already dispatched", "created": 0})
 
@@ -2207,6 +2581,11 @@ async def ai_run_task(task_id: int, request: Request, bg: BackgroundTasks,
         raise HTTPException(status_code=404, detail="任务不存在")
     if not can_access(user, task):
         raise HTTPException(status_code=403, detail="无权操作该任务")
+    if task.circuit_open_at:
+        raise HTTPException(status_code=423, detail="该任务已熔断，先在任务页点「放行」再继续")
+    reason = budget_block_reason(db)
+    if reason:
+        raise HTTPException(status_code=429, detail=reason)
     subs = _subtask_sequence(db, task_id)
     if not subs:
         raise HTTPException(status_code=400, detail="还没有子任务，先点「分发给 AI 执行」")
@@ -2327,6 +2706,169 @@ async def fail_subtask(subtask_id: int, request: Request, db: Session = Depends(
                 user, task.id, sub.id)
     db.commit()
     return RedirectResponse(url=f"/tasks/{task.id}?err=已记录「{sub.title}」失败，可重试", status_code=303)
+
+
+@app.post("/tasks/{task_id}/discuss")
+async def discuss_task(task_id: int, request: Request, bg: BackgroundTasks,
+                       db: Session = Depends(get_db)):
+    """v3.11：让各岗位上黑板讨论，最后平台定稿。与派发流水线互斥——一个任务选一条路走。"""
+    user = get_user_optional(request, db)
+    if not user:
+        raise HTTPException(status_code=401, detail="请先登录")
+    task = db.query(Task).filter(Task.id == task_id).first()
+    if not task:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    if not can_access(user, task):
+        raise HTTPException(status_code=403, detail="无权操作该任务")
+    if task.circuit_open_at:
+        raise HTTPException(status_code=423, detail="该任务已熔断，先在任务页点「放行」")
+    reason = budget_block_reason(db)
+    if reason:
+        raise HTTPException(status_code=429, detail=reason)
+    if pipeline_busy(task_id):
+        return JSONResponse({"message": "already running", "auto_run": True,
+                             "warning": "该任务已经在跑，别重复点。"})
+    has_subs = db.query(SubTask).filter(SubTask.task_id == task_id).count()
+    if has_subs:
+        raise HTTPException(status_code=400, detail="该任务已经派发过流水线，要改走讨论请先「重置」")
+    if db.query(Discussion).filter(Discussion.task_id == task_id).count():
+        raise HTTPException(status_code=409, detail="这个任务已经讨论过一轮，要重开请先「重置」")
+    if not ai_engine.any_configured():
+        raise HTTPException(status_code=400,
+                            detail=f"全部 {len(ai_engine.SPECS)} 家 AI 引擎都未配置，讨论无米下锅。先配一家密钥。")
+    db.query(Task).filter(Task.id == task_id).update({Task.mode: "discussion", Task.status: "dispatched"},
+                                                     synchronize_session=False)
+    log_message(db, "讨论开始",
+                f"任务「{task.title}」进入讨论模式：理解 → 争议 → 共识 → 平台定稿（最多 {MAX_DISCUSS_ROUNDS} 轮）。",
+                user, task_id)
+    audit(db, user, "启动讨论", "task", task_id, "讨论模式", request)
+    db.commit()
+    bg.add_task(run_discussion, task_id)
+    return JSONResponse({"message": "discussion started", "rounds": MAX_DISCUSS_ROUNDS, "auto_run": True,
+                         "warning": "已开始讨论，页面自动刷新进度。"})
+
+
+@app.post("/tasks/{task_id}/circuit-reset")
+async def circuit_reset(task_id: int, request: Request, db: Session = Depends(get_db)):
+    """熔断放行：人手确认问题已处理后，把连续失败计数清零。"""
+    user = get_user_optional(request, db)
+    if not user:
+        raise HTTPException(status_code=401, detail="请先登录")
+    task = db.query(Task).filter(Task.id == task_id).first()
+    if not task:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    if not can_access(user, task):
+        raise HTTPException(status_code=403, detail="无权操作该任务")
+    reset_fail_streak(db, task_id)
+    log_message(db, "熔断放行", f"任务「{task.title}」已手动放行，连续失败计数清零。", user, task_id)
+    audit(db, user, "熔断放行", "task", task_id, "清零失败计数", request)
+    db.commit()
+    return JSONResponse({"message": "released", "fail_streak": 0, "circuit_open": False})
+
+
+def _discuss_page_body(db: Session, task: Task) -> str:
+    rows = (db.query(Discussion).filter(Discussion.task_id == task.id)
+            .order_by(Discussion.id.asc()).all())
+    if not rows:
+        return ('<div class="card"><p>还没有发言。点上面的「开始讨论」，各岗位会上黑板说一轮，'
+                '最后由平台按规则定稿。</p></div>')
+    stage_name = {"understand": "理解", "debate": "争议", "consensus": "共识", "final": "定稿"}
+    out = []
+    for r in rows:
+        color = {"understand": "#3498db", "debate": "#e67e22", "consensus": "#8e44ad", "final": "#27ae60"}.get(r.stage, "#7f8c8d")
+        vis = "" if r.visibility == "public" else ' <span class="badge" style="background:#95a5a6">本岗频道</span>'
+        who = "主持人（平台）" if r.speaker == "platform" else _role_display(r.speaker)
+        body = esc(r.content or "").replace("\n", "<br>")
+        out.append(
+            f'<div class="card" style="border-left:4px solid {color}">'
+            f'<div style="color:#7f8c8d;font-size:13px">第 {r.round_no} 轮 · {stage_name.get(r.stage, r.stage)}'
+            f' · {esc(who)}{vis}</div>'
+            f'<div style="margin-top:8px;line-height:1.7">{body}</div></div>')
+    return "".join(out)
+
+
+@app.get("/tasks/{task_id}/discuss", response_class=HTMLResponse)
+async def discuss_page(request: Request, task_id: int, db: Session = Depends(get_db)):
+    user = get_user_optional(request, db)
+    if not user:
+        return goto_login()
+    task = db.query(Task).filter(Task.id == task_id).first()
+    if not task:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    if not can_access(user, task):
+        return RedirectResponse(url="/tasks?err=无权查看该任务", status_code=303)
+    running = "（讨论进行中）" if pipeline_busy(task_id) else ""
+    body = (
+        '<div class="card">'
+        f'<h2>讨论黑板 · {esc(task.title)}</h2>'
+        '<p style="color:#7f8c8d">规则：每轮各岗位先各自理解，再互相提异议，最后各自给结论；'
+        '定稿权在平台，按「方案听架构、成本听财务、验收听测试」合成，不由单个岗位自定。</p>'
+        f'<p style="color:#7f8c8d">岗位频道的发言只有该岗位自己和主持人看得到 —— 开发看代码、财务看钱，互不看细节。{running}</p>'
+        '<p><a href="/tasks/' + str(task_id) + '">← 回任务</a></p>'
+        '</div>' + _discuss_page_body(db, task))
+    return render("讨论 · " + task.title, body, user, notice_from(request), "/tasks")
+
+
+@app.get("/api/discussions")
+async def api_discussions(task_id: int, request: Request, db: Session = Depends(get_db)):
+    """只读接口：手机上看讨论进度，不用点页面。"""
+    user = get_user_optional(request, db)
+    if not user:
+        raise HTTPException(status_code=401, detail="请先登录")
+    task = db.query(Task).filter(Task.id == task_id).first()
+    if not task or not can_access(user, task):
+        raise HTTPException(status_code=404, detail="任务不存在")
+    rows = (db.query(Discussion).filter(Discussion.task_id == task_id)
+            .order_by(Discussion.id.asc()).all())
+    return {"task_id": task_id, "running": pipeline_busy(task_id), "count": len(rows),
+            "items": [{"round": r.round_no, "stage": r.stage, "speaker": r.speaker,
+                       "visibility": r.visibility, "decided_by": r.decided_by,
+                       "content": r.content, "at": r.created_at.isoformat() if r.created_at else ""}
+                      for r in rows]}
+
+
+@app.get("/usage", response_class=HTMLResponse)
+async def usage_page(request: Request, db: Session = Depends(get_db)):
+    """v3.11：这张表回答"钱花哪儿了"，按引擎、按步骤、按天都拆开。"""
+    user = get_user_optional(request, db)
+    if not user:
+        return goto_login()
+    st = budget_status(db)
+    rows = (db.query(TokenUsage.engine, func.sum(TokenUsage.total_tokens), func.count(TokenUsage.id))
+            .group_by(TokenUsage.engine).all())
+    by_engine = "".join(f"<tr><td>{esc(e or '—')}</td><td>{int(t or 0)}</td><td>{c}</td></tr>" for e, t, c in rows)
+    rows2 = (db.query(TokenUsage.step, func.sum(TokenUsage.total_tokens), func.count(TokenUsage.id))
+             .group_by(TokenUsage.step).order_by(func.sum(TokenUsage.total_tokens).desc()).limit(20).all())
+    by_step = "".join(f"<tr><td>{esc(s or '—')}</td><td>{int(t or 0)}</td><td>{c}</td></tr>" for s, t, c in rows2)
+    recent = (db.query(TokenUsage).order_by(TokenUsage.id.desc()).limit(20).all())
+    rec = "".join(f"<tr><td>{r.created_at.strftime('%m-%d %H:%M') if r.created_at else ''}</td>"
+                  f"<td>{esc(r.engine or '')}</td><td>{esc((r.step or '')[:28])}</td>"
+                  f"<td>{r.total_tokens}</td><td>{'估' if r.estimated else '实'}</td></tr>" for r in recent)
+    bar = ('<div class="card"><b>本月已用</b> ' + f"{st['used']} token" +
+           (f" / 上限 {st['budget']}（剩 {st['remain']}）" if st['budget'] else "（未设上限，MONTHLY_TOKEN_BUDGET=0 表示不限）") +
+           ('<div style="color:#e74c3c;margin-top:8px">已超上限，新的 AI 任务会被拦下。</div>' if st['blocked'] else '') +
+           '</div>')
+    body = (bar +
+            '<div class="card"><h3>按引擎</h3><table><tr><th>引擎</th><th>token</th><th>次数</th></tr>'
+            + (by_engine or '<tr><td colspan=3>还没有调用记录</td></tr>') + '</table></div>'
+            '<div class="card"><h3>按步骤（前 20）</h3><table><tr><th>步骤</th><th>token</th><th>次数</th></tr>'
+            + (by_step or '<tr><td colspan=3>还没有调用记录</td></tr>') + '</table></div>'
+            '<div class="card"><h3>最近 20 次</h3><table><tr><th>时间</th><th>引擎</th><th>步骤</th><th>token</th><th>口径</th></tr>'
+            + (rec or '<tr><td colspan=5>还没有调用记录</td></tr>') + '</table>'
+            '<p style="color:#7f8c8d;font-size:13px">「实」= 接口返回了 usage；「估」= 接口没给，按字符估算（宁可高估）。</p></div>')
+    return render("用量", body, user, notice_from(request), "/usage")
+
+
+@app.get("/api/usage")
+async def api_usage(request: Request, db: Session = Depends(get_db)):
+    user = get_user_optional(request, db)
+    if not user:
+        raise HTTPException(status_code=401, detail="请先登录")
+    st = budget_status(db)
+    rows = (db.query(TokenUsage.engine, func.sum(TokenUsage.total_tokens))
+            .group_by(TokenUsage.engine).all())
+    return {"month": st, "by_engine": {e or "—": int(t or 0) for e, t in rows},
+            "finance_cap": FINANCE_MAX_TOKENS, "fail_streak_limit": TASK_FAIL_STREAK_LIMIT}
 
 
 @app.post("/tasks/{task_id}/reset")
