@@ -37,7 +37,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ai as ai_engine
 
 # --------------------------------------------------------------------------- 配置
-APP_VERSION = "v3.14"
+APP_VERSION = "v3.15"
 
 # ---- 派发并发上限：防"点十下发四十次调用"把预算烧穿 ----
 # 同时最多跑几个任务；多出来的排队等前面跑完（不是拒绝，也不是静默丢弃）
@@ -4652,12 +4652,21 @@ def projects_page(request: Request, db: Session = Depends(get_db)):
             '<p class="muted">选一个 .json 项目包，同代号会整包覆盖（含资料）。上限 20MB。</p>'
             '<form method="post" action="/admin/projects/import" enctype="multipart/form-data">'
             '<input type="file" name="file" accept=".json,application/json" required> '
-            '<button class="btn" type="submit">导入</button></form></div>'
+            '<button class="btn" type="submit">导入</button></form>'
+            '<p class="muted" style="margin-top:14px">手机上找不到下载的文件？直接把项目包的链接粘进来，'
+            '服务端自己去下载（只允许公网 http/https）。</p>'
+            '<form method="post" action="/admin/projects/import-url">'
+            '<input name="url" placeholder="https://…/项目包.json" required '
+            'style="width:100%;padding:10px;border:1px solid #ccd;border-radius:8px">'
+            '<button class="btn" type="submit" style="width:100%;margin-top:8px">从链接导入</button>'
+            '</form></div>'
         )
     notice = ""
     q = request.query_params
     if q.get("imported"):
-        notice = f'<div class="notice ok">已导入「{esc(q.get("imported"))}」的资料 {esc(q.get("docs", "0"))} 篇。</div>'
+        notice = f'<div class="flash ok">已导入「{esc(q.get("imported"))}」的资料 {esc(q.get("docs", "0"))} 篇。</div>'
+    if q.get("urlerr"):
+        notice = f'<div class="flash err">从链接导入失败：{esc(q.get("urlerr"))}</div>'
     body = f'<h2>项目</h2><p class="muted">任务挂在项目下；没指定项目的任务按主项目算，AI 每一步都会带上项目背景与纪律。</p>{notice}{cards}{admin_box}'
     return HTMLResponse(render("项目", body, me, active="/projects", unread=unread_count(db, me)))
 
@@ -4803,6 +4812,39 @@ async def project_archive(request: Request, project_id: int, db: Session = Depen
     return RedirectResponse("/knowledge?ok=已归档并沉淀", status_code=303)
 
 
+@app.post("/admin/projects/import-url")
+async def import_project_url(request: Request, db: Session = Depends(get_db)):
+    """服务端去下载项目包再导入：手机上找不到下载文件时的替代路径（v3.15）。"""
+    me = get_user_optional(request, db)
+    if not is_admin(me):
+        return RedirectResponse("/login", status_code=303)
+    form = await request.form()
+    url = (form.get("url") or "").strip()
+    bad = _http_url_safe(url)
+    if bad:
+        return RedirectResponse(f"/projects?urlerr={url_quote('链接不可用：' + bad)}", status_code=303)
+    try:
+        import httpx
+        async with httpx.AsyncClient(timeout=120, follow_redirects=True) as c:
+            r = await c.get(url)
+        if r.status_code != 200:
+            raise ValueError(f"下载失败，对方返回 HTTP {r.status_code}")
+        raw = r.content
+        if len(raw) > PROJECT_IMPORT_LIMIT:
+            raise ValueError(f"项目包超过 20MB（下载到 {len(raw) // 1024}KB）")
+        payload = json.loads(raw.decode("utf-8", errors="replace"))
+        if not isinstance(payload, dict):
+            raise ValueError("项目包必须是 JSON 对象")
+        p, n, rn = import_project_payload(db, payload)
+    except ValueError as e:
+        return RedirectResponse(f"/projects?urlerr={url_quote(str(e)[:140])}", status_code=303)
+    except Exception as e:
+        return RedirectResponse(f"/projects?urlerr={url_quote(type(e).__name__ + '：' + str(e)[:120])}", status_code=303)
+    audit(db, me, "从链接导入项目包", "project", p.id, f"{p.name}：资料 {n} 篇、例程 {rn} 条", request)
+    db.commit()
+    return RedirectResponse(f"/projects?imported={p.name}&docs={n}", status_code=303)
+
+
 @app.post("/admin/projects/import")
 async def import_project(request: Request, db: Session = Depends(get_db)):
     me = get_user_optional(request, db)
@@ -4898,7 +4940,7 @@ def routines_page(request: Request, db: Session = Depends(get_db)):
     notice = ""
     q = request.query_params
     if q.get("ok"):
-        notice = f'<div class="notice ok">{esc(q.get("ok"))}</div>'
+        notice = f'<div class="flash ok">{esc(q.get("ok"))}</div>'
     body = (
         f'<h2>例程</h2>'
         f'<p class="muted">到点自动建单。标「平台自算」的例程由平台自己抓行情、算完直接回填；'
