@@ -37,7 +37,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ai as ai_engine
 
 # --------------------------------------------------------------------------- 配置
-APP_VERSION = "v3.16"
+APP_VERSION = "v3.17"
 
 # ---- 派发并发上限：防"点十下发四十次调用"把预算烧穿 ----
 # 同时最多跑几个任务；多出来的排队等前面跑完（不是拒绝，也不是静默丢弃）
@@ -2110,7 +2110,8 @@ async def task_detail(request: Request, task_id: int, db: Session = Depends(get_
             action_block = '<div class="flash ok">✅ 全部子任务已完成</div>'
         else:
             action_block = ('<div class="flash err">⚠️ 这个任务状态是「已派发」，但一个子任务都没生成。'
-                            '通常是派发时 AI 拆解失败（可能撞限流）。点下面的按钮重新派发。</div>'
+                            '派发本身只按固定 5 步建任务、不调 AI，出现这情况是旧版本一次提交被打断留下的半截状态。'
+                            '点下面的按钮补建。</div>'
                             f'<button class="btn btn-green" style="width:100%;margin-top:10px" '
                             f'onclick="act(\'/tasks/{task.id}/dispatch\')">🚀 重新派发</button>')
 
@@ -3193,7 +3194,11 @@ async def dispatch_task(task_id: int, request: Request, bg: BackgroundTasks,
     reason = budget_block_reason(db)
     if reason:
         raise HTTPException(status_code=429, detail=reason)
-    if task.status != "pending":
+    # v3.16 修正：状态已经是 dispatched 但一个子任务都没有时，以前这里直接返回「已派发」，
+    # 按钮点多少次都没用，任务永久卡死。这种情况允许补建。
+    sub_n = db.query(SubTask).filter(SubTask.task_id == task_id).count()
+    repair = (task.status == "dispatched" and sub_n == 0)
+    if task.status != "pending" and not repair:
         return JSONResponse({"message": "Task already dispatched", "created": 0})
 
     agents = {a.role: a for a in db.query(Agent).filter(Agent.status == "active").all()}
@@ -3202,14 +3207,15 @@ async def dispatch_task(task_id: int, request: Request, bg: BackgroundTasks,
         raise HTTPException(status_code=400, detail=f"缺少可用的 AI 员工角色：{', '.join(missing)}")
 
     # 原子抢占：并发下只有一个请求能把 pending 改成 dispatched
-    claimed = (
-        db.query(Task)
-        .filter(Task.id == task_id, Task.status == "pending")
-        .update({Task.status: "dispatched"}, synchronize_session=False)
-    )
-    db.commit()
-    if claimed == 0:
-        return JSONResponse({"message": "Task already dispatched", "created": 0})
+    if not repair:
+        claimed = (
+            db.query(Task)
+            .filter(Task.id == task_id, Task.status == "pending")
+            .update({Task.status: "dispatched"}, synchronize_session=False)
+        )
+        db.commit()
+        if claimed == 0:
+            return JSONResponse({"message": "Task already dispatched", "created": 0})
 
     created = 0
     for role, sub_title, sub_desc in DISPATCH_PLAN:
@@ -3219,6 +3225,12 @@ async def dispatch_task(task_id: int, request: Request, bg: BackgroundTasks,
         db.add(SubTask(task_id=task_id, title=sub_title, description=sub_desc,
                        assigned_to=agents[role].id, status="pending"))
         created += 1
+    if created == 0 and not repair:
+        # 状态已抢先改成 dispatched 但一个子任务都没建出来：回滚状态，别留半截
+        db.rollback()
+        db.query(Task).filter(Task.id == task_id).update({Task.status: "pending"}, synchronize_session=False)
+        db.commit()
+        raise HTTPException(status_code=500, detail="派发失败：子任务一个都没建出来，状态已回滚为「待处理」，请再试一次")
     log_message(db, "任务派发",
                 f"任务「{task.title}」已派发：需求分析 → 方案设计 → 执行处理 → 检查总结 → 财务审核，共 {created} 个子任务。",
                 user, task_id)
