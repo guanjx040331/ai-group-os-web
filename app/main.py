@@ -48,7 +48,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ai as ai_engine
 
 # --------------------------------------------------------------------------- 配置
-APP_VERSION = "v3.38"
+APP_VERSION = "v3.39"
 
 # ---- 派发并发上限：防"点十下发四十次调用"把预算烧穿 ----
 # 同时最多跑几个任务；多出来的排队等前面跑完（不是拒绝，也不是静默丢弃）
@@ -2712,12 +2712,18 @@ async def task_detail(request: Request, task_id: int, db: Session = Depends(get_
             seen_unfinished = True
 
         is_finance = (s.title == "财务审核")
+        # v3.39：执行员这一步最容易把「计划」写成「真跑过」。卡片上先把边界说清楚。
+        exec_note = ('<p class="muted" style="color:#e67e22;margin:4px 0 0">'
+                     '⚠️ 平台侧跑不到你本机（Termux / ~/fin）的文件与脚本。这一步的产出是命令清单 + 状态声明；'
+                     '除非正文第一行写了「【执行状态：真跑】」，否则里面的输出都不是真实执行结果。</p>'
+                     if s.title == "任务执行" else '')
         badge_fin = ' <span class="badge" style="background:#f39c12">💰 财务</span>' if is_finance else ''
         left_color = "#f39c12" if is_finance else color
         subs_html += f"""
         <div class="subtask" data-subtask-id="{s.id}" style="border-left-color:{left_color}">
           <div class="row"><h4>{idx}. {esc(s.title)}{badge_fin} <span class="badge" style="background:{color}">{text}</span></h4></div>
           <p class="muted">{esc(s.description or '')}　·　👤 {esc(agent_name)}{retry_txt}{time_txt}</p>
+          {exec_note}
           {error_html}
           {result_html}
           {actions}
@@ -3012,8 +3018,12 @@ AI_STEP_HINT = {
                "「2. 实现说明」写清为什么现在写不出可用的代码，"
                "「3. 自测结果」写拿到材料后准备怎么改、怎么验。"
                "严禁编造带 YOUR_XXX 这类占位符的代码，严禁把没见过的函数名当成项目里已经有的。"),
-    "任务执行": ("严格按 4 个小节作答，标题就用：「1. 执行步骤」（命令/脚本/工具与参数，要能直接复制）"
-               "「2. 执行结果」（真实输出、数据、状态；没真跑就写「未执行」并给出预期，不许编造结果）"
+    "任务执行": ("**第一行必须先写执行状态标记，三选一：`【执行状态：真跑】` / `【执行状态：未执行】` / `【执行状态：环境不具备】`。**"
+               "平台侧跑不到用户本机（Termux / ~/fin）的文件与脚本时，一律写「环境不具备」，并在第 2 小节原样写"
+               "「未执行 · 平台环境无此目录，以下为预期输出格式，非真实结果」，"
+               "严禁粘贴看起来像真实输出的 JSON / 日志 / 数字块，严禁把项目背景资料里的旧数字当成这次跑出来的结果。"
+               "然后严格按 4 个小节作答，标题就用：「1. 执行步骤」（命令/脚本/工具与参数，要能直接复制）"
+               "「2. 执行结果」（真跑就贴真实输出并给取数来源；没跑就写未执行原因）"
                "「3. 遇到的问题与处理」「4. 下一步建议」。"),
     "检查总结": ("严格按 4 个小节作答，标题就用：「1. 检查项」（对应第一步验收标准逐条）「2. 发现的问题」「3. 修复建议」「4. 验收结论」（写明通过/不通过）。"
                "如果上游产出是占位符、伪代码，或者明说了缺材料：验收结论直接写「材料不足 · 不具备验收条件」，"
