@@ -47,7 +47,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ai as ai_engine
 
 # --------------------------------------------------------------------------- 配置
-APP_VERSION = "v3.22"
+APP_VERSION = "v3.23"
 
 # ---- 派发并发上限：防"点十下发四十次调用"把预算烧穿 ----
 # 同时最多跑几个任务；多出来的排队等前面跑完（不是拒绝，也不是静默丢弃）
@@ -309,6 +309,8 @@ class Task(Base):
     mode = Column(String, default="pipeline")
     fail_streak = Column(Integer, default=0)
     circuit_open_at = Column(DateTime, nullable=True)   # 非空=已熔断，等人手动放行
+    # v3.23：只读分享令牌（为空=没开分享）。给「把产出整段复制出来」用，不用登录
+    share_token = Column(String, nullable=True)
     creator = relationship("User", back_populates="tasks")
     subtasks = relationship("SubTask", back_populates="task", cascade="all, delete-orphan")
 
@@ -904,7 +906,7 @@ REQUIRED_COLUMNS = {
     "tasks": [("result", "TEXT"), ("completed_at", "DATETIME"), ("timeout_notified_at", "DATETIME"),
               ("project_id", "INTEGER"), ("routine_id", "INTEGER"), ("run_date", "TEXT"),
               ("mode", "TEXT DEFAULT 'pipeline'"), ("fail_streak", "INTEGER DEFAULT 0"),
-              ("circuit_open_at", "DATETIME")],
+              ("circuit_open_at", "DATETIME"), ("share_token", "TEXT")],
     "subtasks": [
         ("error_message", "TEXT"),
         ("started_at", "DATETIME"),
@@ -2027,6 +2029,118 @@ async def staff_page(request: Request, db: Session = Depends(get_db)):
     return render("工作台", body, user, active="/staff")
 
 
+# --------------------------------------------------------------------------- 只读分享（v3.23）
+# 产出太长，在手机上滑着看不方便，也没法整段复制出来给别人/给助手。
+# 这里开一个带随机令牌的只读页：不登录可看，随时可撤销，只有这一个任务的内容。
+SHARE_STATUS_TEXT = {"completed": "已完成", "failed": "失败", "in_progress": "进行中", "pending": "待处理"}
+
+
+def _share_page_html(task, subs) -> str:
+    stamp = task.completed_at.strftime("%Y-%m-%d %H:%M") if task.completed_at else ""
+    blocks = []
+    if task.result:
+        blocks.append(
+            '<h2>任务最终产出' + (f'（{stamp} 汇总）' if stamp else '') + '</h2>'
+            '<div class="blk final">' + esc(task.result) + '</div>'
+        )
+    for i, s in enumerate(subs, 1):
+        body = (s.result or "").strip()
+        if not body and not s.error_message:
+            continue
+        st = SHARE_STATUS_TEXT.get(s.status, s.status or "")
+        head = f'<h3>{i}. {esc(s.title)}<span class="tag">{esc(st)}</span></h3>'
+        inner = '<div class="blk">' + esc(body) + '</div>' if body else ''
+        if s.error_message:
+            inner += '<div class="blk err">失败原因：' + esc(s.error_message) + '</div>'
+        blocks.append(head + inner)
+    content = "\n".join(blocks) or '<p class="muted">这个任务暂时还没有产出。</p>'
+    return f"""<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<title>{esc(task.title)} · 只读产出</title>
+<style>
+body{{margin:0;padding:16px;background:#f6f7f9;color:#222;
+font:16px/1.8 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif}}
+.wrap{{max-width:820px;margin:0 auto}}
+h1{{font-size:20px;margin:0 0 6px}}
+h2{{font-size:17px;margin:22px 0 10px;color:#1a6b45;border-left:4px solid #27ae60;padding-left:8px}}
+h3{{font-size:16px;margin:20px 0 8px;color:#2c3e50}}
+.blk{{background:#fff;border:1px solid #e3e6ea;border-radius:10px;padding:14px;
+white-space:pre-wrap;word-break:break-word}}
+.blk.final{{border-color:#b7ddc7;background:#f7fbf8}}
+.blk.err{{border-color:#f0a8a2;background:#fdecea;color:#a3281c;margin-top:8px}}
+.tag{{font-size:12px;font-weight:400;color:#666;border:1px solid #ddd;border-radius:10px;
+padding:1px 8px;margin-left:8px;vertical-align:2px}}
+.muted{{color:#888}}
+.bar{{display:flex;gap:10px;align-items:center;margin:10px 0 4px}}
+button{{background:#27ae60;color:#fff;border:0;border-radius:8px;padding:9px 16px;font-size:15px}}
+</style></head><body><div class="wrap">
+<h1>{esc(task.title)}</h1>
+<div class="muted">只读页面 · 合计 {len(subs)} 步 · 删链接即失效</div>
+<div class="bar"><button onclick="cp(this)">📋 复制全文</button>
+<span class="muted" id="hint"></span></div>
+<div id="doc">{content}</div>
+</div>
+<script>
+async function cp(btn){{
+  var t=document.getElementById('doc').innerText;
+  try{{ await navigator.clipboard.writeText(t); btn.textContent='✅ 已复制'; }}
+  catch(e){{
+    var r=document.createRange(); r.selectNodeContents(document.getElementById('doc'));
+    var sel=window.getSelection(); sel.removeAllRanges(); sel.addRange(r);
+    document.getElementById('hint').textContent='已选中，长按选「复制」';
+  }}
+  setTimeout(function(){{ btn.textContent='📋 复制全文'; }}, 2500);
+}}
+</script></body></html>"""
+
+
+@app.post("/tasks/{task_id}/share")
+def task_share(task_id: int, request: Request, db: Session = Depends(get_db)):
+    user = get_user_optional(request, db)
+    if not user:
+        return JSONResponse({"detail": "请先登录"}, status_code=401)
+    task = db.query(Task).filter(Task.id == task_id).first()
+    if not task:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    if not can_access(user, task):
+        raise HTTPException(status_code=403, detail="无权操作该任务")
+    if not task.share_token:
+        task.share_token = secrets.token_urlsafe(16)
+        db.commit()
+        audit(db, user, "分享", "share", task.id, f"生成只读链接：{task.title}", request)
+    return {"ok": True, "url": f"/share/{task.share_token}"}
+
+
+@app.post("/tasks/{task_id}/share-revoke")
+def task_share_revoke(task_id: int, request: Request, db: Session = Depends(get_db)):
+    user = get_user_optional(request, db)
+    if not user:
+        return JSONResponse({"detail": "请先登录"}, status_code=401)
+    task = db.query(Task).filter(Task.id == task_id).first()
+    if not task:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    if not can_access(user, task):
+        raise HTTPException(status_code=403, detail="无权操作该任务")
+    task.share_token = None
+    db.commit()
+    audit(db, user, "分享", "share", task.id, f"撤销只读链接：{task.title}", request)
+    return {"ok": True}
+
+
+@app.get("/share/{token}", response_class=HTMLResponse)
+def share_view(token: str, db: Session = Depends(get_db)):
+    task = db.query(Task).filter(Task.share_token == token).first() if token else None
+    if not task:
+        return HTMLResponse(
+            '<!DOCTYPE html><meta name="viewport" content="width=device-width,initial-scale=1">'
+            '<body style="font:16px/1.8 -apple-system,sans-serif;padding:24px;color:#555">'
+            '<h3>链接无效或已被撤销</h3><p>请找任务创建者重新生成。</p></body>',
+            status_code=404,
+        )
+    return HTMLResponse(_share_page_html(task, _subtask_sequence(db, task.id)))
+
+
 @app.get("/tasks/{task_id}", response_class=HTMLResponse)
 async def task_detail(request: Request, task_id: int, db: Session = Depends(get_db)):
     user = get_user_optional(request, db)
@@ -2159,6 +2273,9 @@ async def task_detail(request: Request, task_id: int, db: Session = Depends(get_
         task_result_html = f"""
         <div class="card" style="border-left:4px solid #27ae60">
           <h3>📦 任务最终产出（{stamp} 汇总）</h3>
+          <div style="margin-bottom:10px">
+            <button class="btn btn-ghost btn-sm" onclick="openShare()">🔗 只读链接（整段复制 / 发给别人）</button>
+          </div>
           <div class="result" style="background:#f7fbf8;border:1px dashed #b7ddc7;padding:14px;border-radius:8px;white-space:pre-wrap;line-height:1.8;color:#333">{esc(task.result)}</div>
         </div>
         """
@@ -2234,6 +2351,12 @@ async def task_detail(request: Request, task_id: int, db: Session = Depends(get_
     <h3 style="margin:20px 0 14px;color:#2c3e50">子任务</h3>
     {subs_html}
     <script>
+    async function openShare() {{
+      const r = await fetch('/tasks/' + {task.id} + '/share', {{ method: 'POST', credentials: 'same-origin' }});
+      const d = await r.json().catch(() => ({{}}));
+      if (r.ok && d.url) {{ location.href = d.url; }}
+      else {{ alert('❌ ' + (d.detail || r.status)); }}
+    }}
     async function act(url) {{
       const btn = event.target;
       if (btn && btn.disabled) return;
