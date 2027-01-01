@@ -48,7 +48,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ai as ai_engine
 
 # --------------------------------------------------------------------------- 配置
-APP_VERSION = "v3.28"
+APP_VERSION = "v3.29"
 
 # ---- 派发并发上限：防"点十下发四十次调用"把预算烧穿 ----
 # 同时最多跑几个任务；多出来的排队等前面跑完（不是拒绝，也不是静默丢弃）
@@ -244,6 +244,9 @@ DISPATCH_PLAN = [
     ("product_manager", "需求分析", "分析任务需求，输出需求清单与验收标准"),
     ("architect", "方案设计", "给出技术方案与实现路径"),
     ("developer", "执行处理", "按方案落地实现"),
+    # v3.29：执行员。开发出方案与代码，执行员负责"照着跑"：命令、参数、数据、例程，
+    # 并如实交代跑了没有、结果是什么。第 3 步名字保持不变，历史任务的子任务标题才对得上。
+    ("executor", "任务执行", "具体执行：跑命令、调工具、抓数据、跑例程，给出可复制的执行步骤与真实结果"),
     ("tester", "检查总结", "验证结果并输出检查总结"),
     # v3.3：财务岗（成本/预算/投产比/风险），排在最后做收口
     ("finance", "财务审核", "核算成本、评估预算、分析投入产出比与财务风险"),
@@ -1014,6 +1017,7 @@ def init_db():
             {"name": "产品经理", "role": "product_manager", "capability_profile": "需求分析、用户调研、PRD撰写"},
             {"name": "架构师", "role": "architect", "capability_profile": "系统设计、技术选型、架构评审"},
             {"name": "开发工程师", "role": "developer", "capability_profile": "代码实现、单元测试、Bug修复"},
+            {"name": "执行员", "role": "executor", "capability_profile": "任务执行、工具调用、数据处理、定时例程"},
             {"name": "测试工程师", "role": "tester", "capability_profile": "测试用例、集成测试、质量报告"},
             {"name": "财务专员", "role": "finance", "capability_profile": "成本核算、预算管理、投入产出比、财务风险提示"},
         ]
@@ -2486,7 +2490,7 @@ async def task_detail(request: Request, task_id: int, db: Session = Depends(get_
             'onclick="act(\'/tasks/' + str(task.id) + '/dispatch\')">🚀 分发给 AI 执行（流水线）</button>'
             '<button class="btn btn-ghost" style="width:100%;margin-top:8px" '
             'onclick="act(\'/tasks/' + str(task.id) + '/discuss\')">💬 开始讨论（各岗位上黑板，平台定稿）</button>'
-            '<p class="muted" style="font-size:13px;margin-top:6px">两条路二选一：流水线是 5 步顺次产出；'
+            '<p class="muted" style="font-size:13px;margin-top:6px">两条路二选一：流水线是 6 步顺次产出；'
             '讨论是多岗位互相挑毛病，最后由平台按规则定稿。同一个任务不能两条都走。</p>'
         )
     elif task.status == "completed":
@@ -2512,7 +2516,7 @@ async def task_detail(request: Request, task_id: int, db: Session = Depends(get_
             action_block = '<div class="flash ok">✅ 全部子任务已完成</div>'
         else:
             action_block = ('<div class="flash err">⚠️ 这个任务状态是「已派发」，但一个子任务都没生成。'
-                            '派发本身只按固定 5 步建任务、不调 AI，出现这情况是旧版本一次提交被打断留下的半截状态。'
+                            '派发本身只按固定 6 步建任务、不调 AI，出现这情况是旧版本一次提交被打断留下的半截状态。'
                             '点下面的按钮补建。</div>'
                             f'<button class="btn btn-green" style="width:100%;margin-top:10px" '
                             f'onclick="act(\'/tasks/{task.id}/dispatch\')">🚀 重新派发</button>')
@@ -2528,7 +2532,7 @@ async def task_detail(request: Request, task_id: int, db: Session = Depends(get_
         review_html += f"""
         <div class="card" style="border-left:4px solid #c0392b">
           <h3>⛔ 返工 {MAX_REVIEW_ROUNDS} 轮仍未通过验收</h3>
-          <p class="muted">五步都跑完了，但检查总结最后仍判不通过 —— 这不是"已经好了"，方案还得改。问题清单在下面。</p>
+          <p class="muted">六步都跑完了，但检查总结最后仍判不通过 —— 这不是"已经好了"，方案还得改。问题清单在下面。</p>
           <div class="result" style="background:#fdecea;border-color:#f0a8a2;color:#a3281c;white-space:pre-wrap">{esc(task.review_feedback or '')}</div>
         </div>
         """
@@ -2708,11 +2712,14 @@ async def task_detail(request: Request, task_id: int, db: Session = Depends(get_
 
 
 # --------------------------------------------------------------------------- AI 流水线（v3.2）
-# v3.24（P0-2）：每步给固定小节模板 —— 格式统一了，五步产出才能横向比较、也好摘要
+# v3.24（P0-2）：每步给固定小节模板 —— 格式统一了，六步产出才能横向比较、也好摘要
 AI_STEP_HINT = {
     "需求分析": "严格按 5 个小节作答，标题就用：「1. 背景」「2. 目标」「3. 用户场景」「4. 功能清单」「5. 非功能与验收标准」，每节逐条编号。",
     "方案设计": "严格按 5 个小节作答，标题就用：「1. 架构与模块」「2. 技术选型」「3. 数据模型」「4. 接口或页面」「5. 风险与取舍」，逐条编号。",
     "执行处理": "严格按 3 个小节作答，标题就用：「1. 产出内容」（代码或步骤，要能直接复制）「2. 实现说明」「3. 自测结果」；不要空话。",
+    "任务执行": ("严格按 4 个小节作答，标题就用：「1. 执行步骤」（命令/脚本/工具与参数，要能直接复制）"
+               "「2. 执行结果」（真实输出、数据、状态；没真跑就写「未执行」并给出预期，不许编造结果）"
+               "「3. 遇到的问题与处理」「4. 下一步建议」。"),
     "检查总结": "严格按 4 个小节作答，标题就用：「1. 检查项」（对应第一步验收标准逐条）「2. 发现的问题」「3. 修复建议」「4. 验收结论」（写明通过/不通过）。",
     "财务审核": "严格按 4 个小节作答，标题就用：「1. 预计成本」（给出量化口径）「2. 预算是否超支」「3. 投入产出比与回本周期」「4. 财务与合规风险」；没数据就用假设并标明。",
 }
@@ -3049,7 +3056,8 @@ DISCUSS_STAGE_HINT = {
 
 def _role_display(role: str) -> str:
     names = {"product_manager": "产品经理", "architect": "架构师", "developer": "开发工程师",
-             "tester": "测试工程师", "finance": "财务专员", "platform": "主持人（平台）"}
+             "executor": "执行员", "tester": "测试工程师", "finance": "财务专员",
+             "platform": "主持人（平台）"}
     return names.get(role, role)
 
 
@@ -3251,8 +3259,9 @@ def score_discussion(db: Session, task_id: int) -> tuple:
     notes.append(f"{d_txt}+{s3}")
 
     speakers = {r.speaker for r in rows if r.speaker and r.speaker != "platform"}
-    s4 = min(20, round(len(speakers) / 5 * 20))
-    notes.append(f"参与 {len(speakers)}/5 岗+{s4}")
+    role_total = max(1, len(DISPATCH_PLAN))
+    s4 = min(20, round(len(speakers) / role_total * 20))
+    notes.append(f"参与 {len(speakers)}/{role_total} 岗+{s4}")
     return s1 + s2 + s3 + s4, "；".join(notes)
 
 
@@ -3266,7 +3275,8 @@ def platform_verdict(db: Session, task_id: int) -> str:
     for r in rows:
         by_role[r.speaker] = (r.content or "").strip()      # 同一岗位多轮取最后一次
     order = [("product_manager", "需求边界"), ("architect", "方案与取舍"),
-             ("developer", "实现路径"), ("tester", "验收结论"), ("finance", "成本与预算")]
+             ("developer", "实现路径"), ("executor", "执行与结果"),
+             ("tester", "验收结论"), ("finance", "成本与预算")]
     parts = ["【平台定稿】（主持人按固定规则合成，不由单个岗位自定）"]
     missing = []
     for role, label in order:
@@ -5102,7 +5112,7 @@ async def admin_providers(request: Request, db: Session = Depends(get_db)):
     {AI_ENGINE_HELP}
     <p class="muted">当前绑定：{esc(bound)}</p>
     <p class="muted">并发上限：<b>{AI_MAX_CONCURRENT_TASKS}</b> 个任务同时执行（变量 <code>AI_MAX_CONCURRENT_TASKS</code> 可改）；
-      此刻运行中 <b>{len(PIPELINE_RUNNING)}</b>，排队 <b>{len(PIPELINE_WAITING)}</b>。一行 5 步，按顺序串行调用。</p>
+      此刻运行中 <b>{len(PIPELINE_RUNNING)}</b>，排队 <b>{len(PIPELINE_WAITING)}</b>。一行 6 步，按顺序串行调用。</p>
     <h3 style="margin:16px 0 8px;color:#2c3e50">员工 → 引擎绑定</h3>
     <p class="muted">哪一步用哪家，在这里改。改完保存即生效（只影响之后派发的任务）。</p>
     <table class="table"><thead><tr><th>员工</th><th>使用引擎</th></tr></thead><tbody>{bind_rows}</tbody></table>

@@ -89,7 +89,7 @@ def main():
     check("建任务", r.status_code == 303 and tid > 0, r.status_code)
     r = c.post(f"/tasks/{tid}/dispatch")
     d = r.json() if r.status_code == 200 else {}
-    check("派发立即返回（非阻塞）", r.status_code == 200 and d.get("created") == 5, d)
+    check("派发立即返回（非阻塞）", r.status_code == 200 and d.get("created") == 6, d)
     check("自动执行已启动", d.get("auto_run") is True, d)
 
     done, html = False, ""
@@ -102,10 +102,10 @@ def main():
     check("流水线跑完（≤60s）", done, "最后状态未见完成")
 
     subs = re.findall(r'data-subtask-id="(\d+)"', html)
-    check("5 个子任务都在", len(set(subs)) == 5, subs)
+    check("6 个子任务都在", len(set(subs)) == 6, subs)
     if args.expect:
         check(f"产出含 {args.expect} ≥5 处", html.count(args.expect) >= 5, html.count(args.expect))
-    check("任务级结果已汇总（5 段，含财务）", "任务最终产出" in html and html.count("【") >= 5
+    check("任务级结果已汇总（6 段，含财务）", "任务最终产出" in html and html.count("【") >= 6
           and "检查总结】" in html and "财务审核】" in html,
           html.count("【"))
     check("任务状态变为已完成", "✅ 任务已完成" in html or "全部子任务已完成" in html)
@@ -147,9 +147,9 @@ def main():
                 break
         check("3 个任务排队后全部跑完", done == 3, done)
         stats = _json.loads(httpx.get(args.mock_url.rstrip("/") + "/stats", timeout=10).text)
-        # v3.24：每单跑完会多做一次「写总结」调用，所以是 3×(5+1)=18 次
+        # v3.29：6 步 + 1 次写总结，3 单 = 3×(6+1)=21 次
         _delta = stats["calls"] - stats0["calls"]
-        check("调用次数增加 18（3 单 × 5 步 + 3 次总结）", _delta == 18, _delta)
+        check("调用次数增加 21（3 单 × 6 步 + 3 次总结）", _delta == 21, _delta)
         check("同时调用数始终 ≤ 2（上限生效）", stats["max_seen"] <= 2, stats["max_seen"])
         # v3.8：提示词真带上了项目背景（不是只写在页面上）
         samples = stats.get("samples") or []

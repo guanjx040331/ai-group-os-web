@@ -196,6 +196,7 @@ ROLE_DEFAULT_PROVIDER = {
     "product_manager": "kimi",
     "architect": "deepseek",
     "developer": "deepseek",
+    "executor": "glm",
     "tester": "doubao",
     "finance": "doubao",
 }

@@ -174,8 +174,9 @@ def main():
     deb = stages.get("debate", [])
     check(all(x["visibility"].startswith("role:") for x in deb), "争议轮全走本岗频道", str([x["visibility"] for x in deb]))
     vis_set = {x["visibility"] for x in deb}
-    check(len(vis_set) == 5 and all(v.startswith("role:") for v in vis_set),
-          "5 个岗位各一个独立频道", str(sorted(vis_set)))
+    check(len(vis_set) == 6 and all(v.startswith("role:") for v in vis_set)
+          and "role:executor" in vis_set,
+          "6 个岗位各一个独立频道（含执行员）", str(sorted(vis_set)))
     check(all(x["visibility"] == "public" for x in stages.get("understand", [])), "理解轮公开可见")
     check(all(x["visibility"] == "public" for x in stages.get("consensus", [])), "共识轮公开可见")
 
