@@ -48,7 +48,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ai as ai_engine
 
 # --------------------------------------------------------------------------- 配置
-APP_VERSION = "v3.31"
+APP_VERSION = "v3.32"
 
 # ---- 派发并发上限：防"点十下发四十次调用"把预算烧穿 ----
 # 同时最多跑几个任务；多出来的排队等前面跑完（不是拒绝，也不是静默丢弃）
@@ -2556,6 +2556,25 @@ async def task_detail(request: Request, task_id: int, db: Session = Depends(get_
             '<button class="btn btn-ghost btn-sm" onclick="resetTask()">↺ 重置派发（清空子任务）</button>'
         )
 
+    # v3.32：「重建」—— 已完成/跑挂的任务不用删掉重建，平台另建一条同名任务并换一条路跑。
+    # 老任务连同它的子任务产出、讨论记录原样保留，方便前后对比。
+    rebuild_block = ""
+    _rebuild_busy = (task.id in PIPELINE_RUNNING or task.id in PIPELINE_WAITING
+                     or any(x.status == "in_progress" for x in subs))
+    # 只给「已经跑完/跑挂」的任务显示：待处理的任务本来就有派发和讨论两个入口，不用再多两个按钮
+    if task.status in ("completed", "failed") and not _rebuild_busy:
+        _keep_tip = '原任务和它的产出原样保留，平台另建一条同名任务并立刻开跑。'
+        rebuild_block = (
+            f'<form method="post" action="/tasks/{task.id}/rebuild" style="display:inline" '
+            f"onsubmit=\"return confirm('{_keep_tip}这次走 6 步流水线，确定？')\">"
+            f'<input type="hidden" name="mode" value="pipeline">'
+            f'<button class="btn btn-ghost btn-sm">🔁 重建为流水线（6 步）</button></form> '
+            f'<form method="post" action="/tasks/{task.id}/rebuild" style="display:inline" '
+            f"onsubmit=\"return confirm('{_keep_tip}这次走讨论，确定？')\">"
+            f'<input type="hidden" name="mode" value="discussion">'
+            f'<button class="btn btn-ghost btn-sm">💬 重建为讨论</button></form>'
+        )
+
     review_html = ""
     if task.review_failed:
         review_html += f"""
@@ -2682,7 +2701,7 @@ async def task_detail(request: Request, task_id: int, db: Session = Depends(get_
         <span>{_task_project_chip(db, task)}</span>
         <span>创建 {task.created_at.strftime('%Y-%m-%d %H:%M')}</span></div>
       {action_block}
-      <div style="margin-top:10px">{reset_block}
+      <div style="margin-top:10px">{reset_block}{rebuild_block}
         <button class="btn btn-red btn-sm" onclick="delTask()">🗑️ 删除任务</button>
       </div>
     </div>
@@ -2724,7 +2743,7 @@ async def task_detail(request: Request, task_id: int, db: Session = Depends(get_
       }}
     }}
     async function delTask() {{
-      if (!confirm('删除任务会连同 4 个子任务和结果一起删除，且不可恢复。确定？')) return;
+      if (!confirm('删除任务会连同全部子任务、讨论记录和产出一起删除，且不可恢复。确定？')) return;
       const r = await fetch('/tasks/{task.id}/delete', {{ method: 'POST', credentials: 'same-origin' }});
       if (r.ok) window.location.href = '/tasks'; else alert('删除失败');
     }}
@@ -4664,6 +4683,49 @@ async def reset_task(task_id: int, request: Request, db: Session = Depends(get_d
     audit(db, user, "重置任务", "task", task_id, f"清空 {removed} 个子任务", request)
     db.commit()
     return JSONResponse({"message": "reset", "removed": removed})
+
+
+@app.post("/tasks/{task_id}/rebuild")
+async def rebuild_task(task_id: int, request: Request, bg: BackgroundTasks,
+                       db: Session = Depends(get_db)):
+    """v3.32：「重建」——老任务不动，另建一条同名任务并换一条路跑（流水线 ↔ 讨论）。
+    以前想换模式只能删任务重建，产出和讨论记录全丢；现在老任务原样留着，方便前后对比。"""
+    user = get_user_optional(request, db)
+    if not user:
+        return goto_login()
+    old = db.query(Task).filter(Task.id == task_id).first()
+    if not old:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    if not can_access(user, old):
+        raise HTTPException(status_code=403, detail="无权操作该任务")
+    if pipeline_busy(task_id):
+        return RedirectResponse(url=f"/tasks/{task_id}?err=原任务还在跑，等它跑完再重建", status_code=303)
+    form = await request.form()
+    want = "discussion" if (form.get("mode") or "").startswith("discuss") else "pipeline"
+    mode_text = "讨论（各岗位上黑板、平台定稿）" if want == "discussion" else "6 步流水线"
+    new = Task(title=old.title, description=old.description, status="pending",
+               priority=old.priority or 1, created_by=user.id,
+               project_id=old.project_id, mode="pipeline",
+               dispatch_note=(f"[{now_bj():%m-%d %H:%M:%S}] 由任务 #{old.id} 重建，"
+                              f"这次改走 {mode_text}"))
+    db.add(new)
+    db.commit()
+    db.refresh(new)
+    nid = new.id
+    log_message(db, "任务重建", f"任务「{old.title}」由 #{old.id} 重建为 #{nid}，改走 {mode_text}。",
+                user, nid)
+    audit(db, user, "重建任务", "task", nid, f"源自 #{task_id}，模式 {want}", request)
+    db.commit()
+    # 直接开跑：复用派发/讨论本身的全套校验（预算、熔断、密钥、岗位齐全）
+    try:
+        if want == "discussion":
+            await discuss_task(nid, request, bg, db)
+        else:
+            await dispatch_task(nid, request, bg, db)
+    except HTTPException as e:
+        return RedirectResponse(url=f"/tasks/{nid}?err=已重建，但没能立刻开跑：{e.detail}",
+                                status_code=303)
+    return RedirectResponse(url=f"/tasks/{nid}?ok=已重建并开始跑 {mode_text}", status_code=303)
 
 
 @app.post("/tasks/{task_id}/delete")
