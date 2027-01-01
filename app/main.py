@@ -47,7 +47,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ai as ai_engine
 
 # --------------------------------------------------------------------------- 配置
-APP_VERSION = "v3.26"
+APP_VERSION = "v3.27"
 
 # ---- 派发并发上限：防"点十下发四十次调用"把预算烧穿 ----
 # 同时最多跑几个任务；多出来的排队等前面跑完（不是拒绝，也不是静默丢弃）
@@ -303,6 +303,8 @@ class Task(Base):
     # v3.24：平台自己写的一页纸总结（400 字），产出太长时不用通读
     summary = Column(Text, nullable=True)
     summary_at = Column(DateTime, nullable=True)
+    # v3.27：总结失败的原因要留在页面上，否则卡片一片空白，用户不知道是没跑还是跑挂了
+    summary_error = Column(Text, nullable=True)
     # v3.24（P0-1）：讨论质量评分（0-100）与分项说明，纯规则算，不花 token
     disc_score = Column(Integer, nullable=True)
     disc_notes = Column(Text, nullable=True)
@@ -924,7 +926,7 @@ REQUIRED_COLUMNS = {
               ("project_id", "INTEGER"), ("routine_id", "INTEGER"), ("run_date", "TEXT"),
               ("mode", "TEXT DEFAULT 'pipeline'"), ("fail_streak", "INTEGER DEFAULT 0"),
               ("circuit_open_at", "DATETIME"), ("share_token", "TEXT"),
-              ("summary", "TEXT"), ("summary_at", "DATETIME"),
+              ("summary", "TEXT"), ("summary_at", "DATETIME"), ("summary_error", "TEXT"),
               ("disc_score", "INTEGER"), ("disc_notes", "TEXT"),
               ("review_round", "INTEGER DEFAULT 0"), ("review_feedback", "TEXT"),
               ("review_failed", "INTEGER DEFAULT 0")],
@@ -1437,6 +1439,45 @@ async def routine_loop():
         await asyncio.sleep(ROUTINE_TICK_SEC)
 
 
+SUMMARY_BACKFILL_ENABLED = (os.getenv("SUMMARY_BACKFILL") or "1").strip() == "1"
+
+
+async def _backfill_one_summary():
+    """找一条「已完成但没有任何总结、也没记录过失败」的任务，补写一页纸。
+    一次只补一条：这类任务可能有十几条，一口气补完会烧掉一堆 token。"""
+    db = SessionLocal()
+    try:
+        row = (db.query(Task.id)
+               .filter(Task.status == "completed")
+               .filter((Task.summary.is_(None)) | (Task.summary == ""))
+               .filter((Task.summary_error.is_(None)) | (Task.summary_error == ""))
+               .order_by(Task.completed_at.asc()).first())
+        tid = row[0] if row else None
+    finally:
+        db.close()
+    if tid is None:
+        return 0
+    r = await write_task_summary(tid)
+    if r.get("ok"):
+        print(f"📝 已为任务 {tid} 补写一页纸总结（{r.get('chars')} 字）")
+    return 1
+
+
+async def summary_backfill_loop():
+    """v3.27：历史上跑完却没总结的任务（尤其讨论模式定稿的），后台慢慢补齐。
+    失败一次就会记 summary_error，不再自动重试，等用户自己点「生成总结」。"""
+    await asyncio.sleep(15)
+    while True:
+        try:
+            if SUMMARY_BACKFILL_ENABLED:
+                await _backfill_one_summary()
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            print(f"⚠️  总结补齐异常：{e}", file=sys.stderr)
+        await asyncio.sleep(60)
+
+
 async def timeout_loop():
     """后台循环。所有异常都在里面吞掉，绝不让它把服务带崩。"""
     while True:
@@ -1463,12 +1504,14 @@ async def lifespan(_: FastAPI):
     else:
         print("⏱️  超时提醒已关闭（两个阈值都是负数）")
     scheduler = asyncio.create_task(routine_loop())
+    backfiller = asyncio.create_task(summary_backfill_loop())
+    print("📝 总结补齐已启动：每 60 秒补一条「已完成但没总结」的任务（关：SUMMARY_BACKFILL=0）")
     print(f"🗓️  例程调度已启动：每 {ROUTINE_TICK_SEC} 秒扫一次，按北京时间建单；"
           f"迟到超过 {ROUTINE_MAX_LATE_MIN} 分钟只记跳过")
     try:
         yield
     finally:
-        for task in (sweeper, scheduler):
+        for task in (sweeper, scheduler, backfiller):
             if task is not None:
                 task.cancel()
                 try:
@@ -2002,18 +2045,18 @@ def check_output_format(text: str) -> int:
 SUMMARY_PER_STEP_CHARS = 1200   # 每步喂给总结者的原文上限，太长会把总结拖慢
 
 
-def _summary_prompt(task: Task, subs) -> str:
+def _summary_prompt(task: Task, material_rows) -> str:
     parts = []
-    for i, x in enumerate(subs, 1):
-        body = (x.result or "").strip()
+    for i, (label, body) in enumerate(material_rows, 1):
+        body = (body or "").strip()
         if not body:
             continue
-        parts.append(f"【第{i}步 {x.title}】\n{body[:SUMMARY_PER_STEP_CHARS]}")
+        parts.append(f"【第{i}部分 {label}】\n{body[:SUMMARY_PER_STEP_CHARS]}")
     material = "\n\n".join(parts)
     return (
         f"任务标题：{task.title}\n"
         f"任务描述：{(task.description or '（无）')[:500]}\n\n"
-        f"下面是这个任务五步的真实产出（过长部分已截断）：\n{material}\n\n"
+        f"下面是这个任务的全部真实产出（过长部分已截断）：\n{material}\n\n"
         "请给委托人写一页纸总结，400 字以内，中文，严格按四段：\n"
         "1）一句话结论\n"
         "2）关键发现 3~5 条（有数字就写数字）\n"
@@ -2021,6 +2064,21 @@ def _summary_prompt(task: Task, subs) -> str:
         "4）缺口或风险（清单）\n"
         "不要复述过程，不要客套，不要评价写得怎么样。"
     )
+
+
+async def _maybe_write_summary(task_id: int) -> dict:
+    """任务已完成、但还没有总结时补一个。
+    v3.27：调用点从流水线/讨论的 body 内部移到「运行标记已摘掉」之后 ——
+    否则任务已完成却还占着执行位，用户点讨论/派发会被判「已经在跑」。"""
+    db = SessionLocal()
+    try:
+        t = db.query(Task).filter(Task.id == task_id).first()
+        need = bool(t and t.status == "completed" and not t.summary)
+    finally:
+        db.close()
+    if not need:
+        return {"ok": True, "skipped": True}
+    return await write_task_summary(task_id)
 
 
 async def write_task_summary(task_id: int) -> dict:
@@ -2031,20 +2089,25 @@ async def write_task_summary(task_id: int) -> dict:
         if not task:
             return {"ok": False, "error": "任务不存在"}
         subs = _subtask_sequence(db, task_id)
-        if not any((x.result or "").strip() for x in subs):
+        rows = [(x.title, x.result) for x in subs if (x.result or "").strip()]
+        if not rows and (task.result or "").strip():
+            # v3.27：讨论模式定稿的任务没有子任务，产出就写在 task.result 里。
+            # 以前这里只看子任务，于是讨论跑完的任务永远生成不出总结（卡片空白）。
+            rows = [("平台定稿（讨论模式）", task.result)]
+        if not rows:
             return {"ok": False, "error": "这个任务还没有任何产出，没法总结"}
         actual, _ = ai_engine.pick("glm")
         if not actual:
             return {"ok": False, "error": "没有可用的 AI 引擎（未配置密钥）"}
         usage = {}
-        text = await ai_engine.chat(actual, _summary_prompt(task, subs), usage_out=usage)
+        text = await ai_engine.chat(actual, _summary_prompt(task, rows), usage_out=usage)
         text = (text or "").strip()
         if not text:
             return {"ok": False, "error": "AI 返回了空内容"}
         record_usage(db, task_id=task_id, user_id=task.created_by, engine=actual,
                      step="总结", usage=usage)
         db.query(Task).filter(Task.id == task_id).update(
-            {Task.summary: text[:4000], Task.summary_at: datetime.now()},
+            {Task.summary: text[:4000], Task.summary_at: datetime.now(), Task.summary_error: None},
             synchronize_session=False)
         db.commit()
         return {"ok": True, "engine": actual, "chars": len(text)}
@@ -2052,6 +2115,10 @@ async def write_task_summary(task_id: int) -> dict:
         msg = (str(e) if isinstance(e, ai_engine.AIError) else f"{type(e).__name__}: {e}")[:300]
         print(f"⚠️  写总结失败（task={task_id}）：{msg}", file=sys.stderr)
         try:
+            db.rollback()
+            db.query(Task).filter(Task.id == task_id).update(
+                {Task.summary_error: msg[:500]}, synchronize_session=False)
+            db.commit()
             log_message(db, "总结失败", f"任务 {task_id} 的一页纸总结生成失败：{msg}", None, task_id)
             db.commit()
         except Exception:
@@ -2473,13 +2540,19 @@ async def task_detail(request: Request, task_id: int, db: Session = Depends(get_
         </div>
         """
     elif task.status == "completed":
-        summary_html = """
-        <div class="card" style="border-left:4px solid #95a5a6">
-          <h3>📝 一页纸总结</h3>
-          <p class="muted">产出太长不用通读，让平台压成 400 字：结论、关键发现、能直接用的、缺口风险。</p>
-          <button class="btn btn-green btn-sm" onclick="genSummary()">生成总结</button>
-        </div>
-        """
+        _serr = (task.summary_error or "").strip()
+        _serr_html = ""
+        if _serr:
+            _serr_html = ('<div class="result" style="background:#fdecea;border-color:#f0a8a2;color:#a3281c;'
+                          'white-space:pre-wrap;margin-bottom:10px">⚠️ 上次生成失败：' + esc(_serr) + '</div>')
+        summary_html = (
+            '<div class="card" style="border-left:4px solid #95a5a6">'
+            '<h3>📝 一页纸总结</h3>'
+            + _serr_html +
+            '<p class="muted">产出太长不用通读，让平台压成 400 字：结论、关键发现、能直接用的、缺口风险。</p>'
+            '<button class="btn btn-green btn-sm" onclick="genSummary()">生成总结</button>'
+            '</div>'
+        )
 
     task_result_html = ""
     if task.result:
@@ -2696,11 +2769,17 @@ async def run_ai_pipeline(task_id: int):
     async with sem:                      # 并发上限：超出就排队，不拒绝也不丢
         PIPELINE_WAITING.discard(task_id)
         PIPELINE_RUNNING.add(task_id)
+        failed = False
         try:
             await _run_pipeline_body(task_id)
+        except Exception as e:
+            failed = True
+            print(f"⚠️  流水线异常（task={task_id}）：{type(e).__name__}: {e}", file=sys.stderr)
         finally:
             # 无论成功、失败还是取消都要摘掉标记，否则任务会永远卡在"执行中"、也无法补跑
             PIPELINE_RUNNING.discard(task_id)
+        if not failed:
+            await _maybe_write_summary(task_id)
 
 
 async def _run_pipeline_body(task_id: int):
@@ -2827,9 +2906,7 @@ async def _run_pipeline_body(task_id: int):
                 db.commit()
             _maybe_complete_task(db, task, _user(db, creator_id))
             reset_fail_streak(db, task_id)
-            if task.status == "completed" and not task.summary:
-                # 自动写总结：慢一步没关系，失败也只是没总结，不影响任务已完成的事实
-                await write_task_summary(task_id)
+            # 总结统一挪到 run_ai_pipeline 摘掉运行标记之后再写（见 _maybe_write_summary）
     except Exception as e:
         print(f"⚠️  AI 流水线异常（task={task_id}）：{type(e).__name__}: {e}", file=sys.stderr)
     finally:
@@ -3041,6 +3118,8 @@ async def run_discussion(task_id: int):
             print(f"⚠️  讨论异常（task={task_id}）：{type(e).__name__}: {e}", file=sys.stderr)
         finally:
             PIPELINE_RUNNING.discard(task_id)
+        # v3.27：定稿也算完成，一页纸总结照样要有
+        await _maybe_write_summary(task_id)
 
 
 async def _run_discussion_body(task_id: int):
@@ -3126,6 +3205,7 @@ async def _run_discussion_body(task_id: int):
             t.completed_at = datetime.now()
             t.result = verdict
             db.commit()
+        # 讨论定稿后的总结同样交回 run_discussion 收尾时再写
     finally:
         db.close()
 
