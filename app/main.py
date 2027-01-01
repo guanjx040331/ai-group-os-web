@@ -17,6 +17,7 @@ from datetime import datetime, timedelta
 from typing import Optional
 from html import escape as esc
 from contextlib import asynccontextmanager
+import re
 import asyncio
 import csv
 import io
@@ -47,7 +48,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ai as ai_engine
 
 # --------------------------------------------------------------------------- 配置
-APP_VERSION = "v3.27"
+APP_VERSION = "v3.28"
 
 # ---- 派发并发上限：防"点十下发四十次调用"把预算烧穿 ----
 # 同时最多跑几个任务；多出来的排队等前面跑完（不是拒绝，也不是静默丢弃）
@@ -828,6 +829,10 @@ BASE_CSS = """
     .bar-row { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; font-size: .92em; }
     .bar-row .lbl { width: 96px; color: #667085; flex: none; }
     .bar-row .track { flex: 1; height: 12px; background: #eef1f6; border-radius: 6px; overflow: hidden; }
+    /* v3.28：长文正文块。以前这块颜色硬编码在 inline style 里，深色模式下没跟着翻，
+       手机上就是深底深字，几乎看不见 */
+    .doc-text { color: #1f2328; }
+    .doc-text strong { color: #10151b; font-weight: 700; }
     .bar-row .track i { display: block; height: 100%; background: linear-gradient(90deg,#667eea,#2ecc71); }
     .bar-row .num { width: 62px; text-align: right; color: #2c3e50; flex: none; }
     table.simple { width: 100%; border-collapse: collapse; font-size: .93em; }
@@ -854,6 +859,8 @@ BASE_CSS = """
       .warn { background: #2f2712; color: #ecc878; }
       .bar-row .track { background: #2b3341; }
       table.simple th, table.simple td { border-bottom-color: #2a323e; }
+      .doc-text { color: #e3e8f2; }
+      .doc-text strong { color: #ffffff; }
     }
 """
 
@@ -1935,6 +1942,12 @@ def _subtask_sequence(db: Session, task_id: int):
     return db.query(SubTask).filter(SubTask.task_id == task_id).order_by(SubTask.id).all()
 
 
+def _rich(text: str) -> str:
+    """把 **粗体** 渲染成真粗体。先转义再替换：标签是我们自己加的，不会把内容里的 HTML 带进来。"""
+    body = esc(text or "")
+    return re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", body)
+
+
 def _duration_text(task: Task) -> str:
     if not task.created_at:
         return "-"
@@ -2279,6 +2292,7 @@ def _share_page_html(task, subs) -> str:
     return f"""<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="robots" content="noindex,nofollow">
+<meta name="color-scheme" content="only light">
 <title>{esc(task.title)} · 只读产出</title>
 <style>
 body{{margin:0;padding:16px;background:#f6f7f9;color:#222;
@@ -2533,7 +2547,7 @@ async def task_detail(request: Request, task_id: int, db: Session = Depends(get_
         summary_html = f"""
         <div class="card" style="border-left:4px solid #2980b9">
           <h3>📝 一页纸总结{f'（{sstamp} 生成）' if sstamp else ''}</h3>
-          <div style="white-space:pre-wrap;line-height:1.9;color:#333">{esc(task.summary)}</div>
+          <div class="doc-text" style="white-space:pre-wrap;line-height:1.9">{_rich(task.summary)}</div>
           <div style="margin-top:12px">
             <button class="btn btn-ghost btn-sm" onclick="genSummary()">🔄 重新生成</button>
           </div>
@@ -2563,7 +2577,7 @@ async def task_detail(request: Request, task_id: int, db: Session = Depends(get_
           <div style="margin-bottom:10px">
             <button class="btn btn-ghost btn-sm" onclick="openShare()">🔗 只读链接（整段复制 / 发给别人）</button>
           </div>
-          <div class="result" style="background:#f7fbf8;border:1px dashed #b7ddc7;padding:14px;border-radius:8px;white-space:pre-wrap;line-height:1.8;color:#333">{esc(task.result)}</div>
+          <div class="result doc-text" style="background:#f7fbf8;border:1px dashed #b7ddc7;padding:14px;border-radius:8px;white-space:pre-wrap;line-height:1.8">{esc(task.result)}</div>
         </div>
         """
 
