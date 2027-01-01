@@ -47,7 +47,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ai as ai_engine
 
 # --------------------------------------------------------------------------- 配置
-APP_VERSION = "v3.23"
+APP_VERSION = "v3.24"
 
 # ---- 派发并发上限：防"点十下发四十次调用"把预算烧穿 ----
 # 同时最多跑几个任务；多出来的排队等前面跑完（不是拒绝，也不是静默丢弃）
@@ -298,6 +298,12 @@ class Task(Base):
     # v3 新增：整任务的最终产出汇总 + 完成时间（旧库由启动迁移自动补齐）
     result = Column(Text, nullable=True)
     completed_at = Column(DateTime, nullable=True)
+    # v3.24：平台自己写的一页纸总结（400 字），产出太长时不用通读
+    summary = Column(Text, nullable=True)
+    summary_at = Column(DateTime, nullable=True)
+    # v3.24（P0-1）：讨论质量评分（0-100）与分项说明，纯规则算，不花 token
+    disc_score = Column(Integer, nullable=True)
+    disc_notes = Column(Text, nullable=True)
     # v3.7：超时提醒时间戳，避免同一个任务被反复提醒
     timeout_notified_at = Column(DateTime, nullable=True)
     # v3.8：任务归属项目（旧库由启动迁移补齐；为空时按主项目处理）
@@ -330,6 +336,10 @@ class SubTask(Base):
     started_at = Column(DateTime, nullable=True)
     # v3.2：实际执行的引擎（可能因回退与员工默认引擎不同），便于事后核对
     provider = Column(String, nullable=True)
+    # v3.24（P0-3）：失败原因分类，便于统计"到底是穷还是不会"
+    error_type = Column(String, nullable=True)
+    # v3.24（P0-2）：产出格式是否合格（1 合格 / 0 偏简）。只标注，不拦截
+    format_ok = Column(Integer, nullable=True)
     retry_count = Column(Integer, default=0)
     completed_at = Column(DateTime, nullable=True)
     failed_at = Column(DateTime, nullable=True)
@@ -906,11 +916,13 @@ REQUIRED_COLUMNS = {
     "tasks": [("result", "TEXT"), ("completed_at", "DATETIME"), ("timeout_notified_at", "DATETIME"),
               ("project_id", "INTEGER"), ("routine_id", "INTEGER"), ("run_date", "TEXT"),
               ("mode", "TEXT DEFAULT 'pipeline'"), ("fail_streak", "INTEGER DEFAULT 0"),
-              ("circuit_open_at", "DATETIME"), ("share_token", "TEXT")],
+              ("circuit_open_at", "DATETIME"), ("share_token", "TEXT"),
+              ("summary", "TEXT"), ("summary_at", "DATETIME"),
+              ("disc_score", "INTEGER"), ("disc_notes", "TEXT")],
     "subtasks": [
         ("error_message", "TEXT"),
         ("started_at", "DATETIME"),
-        ("provider", "TEXT"),
+        ("provider", "TEXT"), ("error_type", "TEXT"), ("format_ok", "INTEGER"),
         ("retry_count", "INTEGER DEFAULT 0"),
         ("completed_at", "DATETIME"),
         ("failed_at", "DATETIME"),
@@ -1908,6 +1920,98 @@ def _maybe_complete_task(db: Session, task: Task, user: User):
         db.commit()
 
 
+# --------------------------------------------------------------------------- v3.24 失败分类与格式校验
+def classify_error(msg: str) -> str:
+    """把失败原因归成 6 类，统计时不用一条条读。纯字符串判断，不调 AI。"""
+    m = (msg or "").lower()
+    if "未配置密钥" in m or "未配密钥" in m:
+        return "密钥"
+    if "超时" in m or "timeout" in m or "timed out" in m:
+        return "超时"
+    if "1305" in m or "429" in m or "访问量" in m or "限流" in m or "rate limit" in m:
+        return "限流"
+    if "connect" in m or "网络" in m or "dns" in m or "ssl" in m:
+        return "网络"
+    if "content" in m or "审核" in m or "违规" in m:
+        return "内容"
+    return "模型错误"
+
+
+def check_output_format(text: str) -> int:
+    """产出格式是否合格：够长且带编号/小标题就算合格。只标注不拦截，
+    免得为了格式把已经跑出来的内容判死。"""
+    t = (text or "").strip()
+    if len(t) < 300:
+        return 0
+    heads = ("1.", "1、", "一、", "## ", "### ", "# ", "**1")
+    return 1 if any(h in t for h in heads) else 0
+
+
+# --------------------------------------------------------------------------- v3.24 平台自动写总结
+# 五个岗位的产出加起来几千字，委托人没法通读。这里让平台自己在任务跑完后
+# 用一次 AI 调用压成一页纸（400 字），失败只留痕、绝不影响任务本身的结果。
+SUMMARY_PER_STEP_CHARS = 1200   # 每步喂给总结者的原文上限，太长会把总结拖慢
+
+
+def _summary_prompt(task: Task, subs) -> str:
+    parts = []
+    for i, x in enumerate(subs, 1):
+        body = (x.result or "").strip()
+        if not body:
+            continue
+        parts.append(f"【第{i}步 {x.title}】\n{body[:SUMMARY_PER_STEP_CHARS]}")
+    material = "\n\n".join(parts)
+    return (
+        f"任务标题：{task.title}\n"
+        f"任务描述：{(task.description or '（无）')[:500]}\n\n"
+        f"下面是这个任务五步的真实产出（过长部分已截断）：\n{material}\n\n"
+        "请给委托人写一页纸总结，400 字以内，中文，严格按四段：\n"
+        "1）一句话结论\n"
+        "2）关键发现 3~5 条（有数字就写数字）\n"
+        "3）能直接用的东西（清单；没有就写「无」）\n"
+        "4）缺口或风险（清单）\n"
+        "不要复述过程，不要客套，不要评价写得怎么样。"
+    )
+
+
+async def write_task_summary(task_id: int) -> dict:
+    """生成并保存总结。任何异常只返错，不抛给调用方。"""
+    db = SessionLocal()
+    try:
+        task = db.query(Task).filter(Task.id == task_id).first()
+        if not task:
+            return {"ok": False, "error": "任务不存在"}
+        subs = _subtask_sequence(db, task_id)
+        if not any((x.result or "").strip() for x in subs):
+            return {"ok": False, "error": "这个任务还没有任何产出，没法总结"}
+        actual, _ = ai_engine.pick("glm")
+        if not actual:
+            return {"ok": False, "error": "没有可用的 AI 引擎（未配置密钥）"}
+        usage = {}
+        text = await ai_engine.chat(actual, _summary_prompt(task, subs), usage_out=usage)
+        text = (text or "").strip()
+        if not text:
+            return {"ok": False, "error": "AI 返回了空内容"}
+        record_usage(db, task_id=task_id, user_id=task.created_by, engine=actual,
+                     step="总结", usage=usage)
+        db.query(Task).filter(Task.id == task_id).update(
+            {Task.summary: text[:4000], Task.summary_at: datetime.utcnow()},
+            synchronize_session=False)
+        db.commit()
+        return {"ok": True, "engine": actual, "chars": len(text)}
+    except Exception as e:
+        msg = (str(e) if isinstance(e, ai_engine.AIError) else f"{type(e).__name__}: {e}")[:300]
+        print(f"⚠️  写总结失败（task={task_id}）：{msg}", file=sys.stderr)
+        try:
+            log_message(db, "总结失败", f"任务 {task_id} 的一页纸总结生成失败：{msg}", None, task_id)
+            db.commit()
+        except Exception:
+            pass
+        return {"ok": False, "error": msg}
+    finally:
+        db.close()
+
+
 # --------------------------------------------------------------------------- v3.16 AI 员工工作台
 def staff_snapshot(db: Session) -> dict:
     """谁在干什么：按岗位汇总今天的产出、正在做的事、最近一次结果。"""
@@ -2038,6 +2142,8 @@ SHARE_STATUS_TEXT = {"completed": "已完成", "failed": "失败", "in_progress"
 def _share_page_html(task, subs) -> str:
     stamp = task.completed_at.strftime("%Y-%m-%d %H:%M") if task.completed_at else ""
     blocks = []
+    if task.summary:
+        blocks.append('<h2>一页纸总结</h2><div class="blk final">' + esc(task.summary) + '</div>')
     if task.result:
         blocks.append(
             '<h2>任务最终产出' + (f'（{stamp} 汇总）' if stamp else '') + '</h2>'
@@ -2093,6 +2199,19 @@ async function cp(btn){{
   setTimeout(function(){{ btn.textContent='📋 复制全文'; }}, 2500);
 }}
 </script></body></html>"""
+
+
+@app.post("/tasks/{task_id}/summarize")
+async def task_summarize(task_id: int, request: Request, db: Session = Depends(get_db)):
+    user = get_user_optional(request, db)
+    if not user:
+        return JSONResponse({"detail": "请先登录"}, status_code=401)
+    task = db.query(Task).filter(Task.id == task_id).first()
+    if not task:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    if not can_access(user, task):
+        raise HTTPException(status_code=403, detail="无权操作该任务")
+    return await write_task_summary(task_id)
 
 
 @app.post("/tasks/{task_id}/share")
@@ -2202,8 +2321,15 @@ async def task_detail(request: Request, task_id: int, db: Session = Depends(get_
         else:
             actions = ""
 
-        error_html = f'<div class="result" style="border-color:#f1b0a8;background:#fdf3f2;color:#a12b20">失败原因：{esc(s.error_message)}</div>' if (s.status == "failed" and s.error_message) else ""
-        result_html = f'<div class="result">{esc(s.result)}</div>' if s.result else ""
+        _et = (f'　<span class="badge" style="background:#8e44ad">类型：{esc(s.error_type)}</span>'
+               if (s.status == "failed" and s.error_type) else "")
+        error_html = (f'<div class="result" style="border-color:#f1b0a8;background:#fdf3f2;color:#a12b20">'
+                      f'失败原因：{esc(s.error_message)}{_et}</div>'
+                      if (s.status == "failed" and s.error_message) else "")
+        _fmt = ('<p class="muted" style="margin-top:6px">⚠ 格式偏简：没编号也没小标题，'
+                '拿去用之前可能要自己理一遍。</p>'
+                if (s.status == "completed" and s.format_ok == 0) else "")
+        result_html = (f'<div class="result">{esc(s.result)}</div>{_fmt}' if s.result else "")
 
         if s.status != "completed":
             seen_unfinished = True
@@ -2267,6 +2393,27 @@ async def task_detail(request: Request, task_id: int, db: Session = Depends(get_
             '<button class="btn btn-ghost btn-sm" onclick="resetTask()">↺ 重置派发（清空子任务）</button>'
         )
 
+    summary_html = ""
+    if task.summary:
+        sstamp = task.summary_at.strftime("%m-%d %H:%M") if task.summary_at else ""
+        summary_html = f"""
+        <div class="card" style="border-left:4px solid #2980b9">
+          <h3>📝 一页纸总结{f'（{sstamp} 生成）' if sstamp else ''}</h3>
+          <div style="white-space:pre-wrap;line-height:1.9;color:#333">{esc(task.summary)}</div>
+          <div style="margin-top:12px">
+            <button class="btn btn-ghost btn-sm" onclick="genSummary()">🔄 重新生成</button>
+          </div>
+        </div>
+        """
+    elif task.status == "completed":
+        summary_html = """
+        <div class="card" style="border-left:4px solid #95a5a6">
+          <h3>📝 一页纸总结</h3>
+          <p class="muted">产出太长不用通读，让平台压成 400 字：结论、关键发现、能直接用的、缺口风险。</p>
+          <button class="btn btn-green btn-sm" onclick="genSummary()">生成总结</button>
+        </div>
+        """
+
     task_result_html = ""
     if task.result:
         stamp = task.completed_at.strftime("%Y-%m-%d %H:%M") if task.completed_at else "-"
@@ -2297,8 +2444,13 @@ async def task_detail(request: Request, task_id: int, db: Session = Depends(get_
 
     disc_n = db.query(Discussion).filter(Discussion.task_id == task.id).count()
     if disc_n:
+        _sc_txt = ""
+        if task.disc_score is not None:
+            _sc_txt = (f'　<span class="badge" style="background:'
+                       f'{"#27ae60" if task.disc_score >= 60 else "#f39c12"}">'
+                       f'质量 {task.disc_score} 分</span>')
         action_block += (f'<div style="margin-top:10px"><a class="btn btn-ghost btn-sm" '
-                         f'href="/tasks/{task.id}/discuss">💬 查看讨论黑板（{disc_n} 条发言）</a></div>')
+                         f'href="/tasks/{task.id}/discuss">💬 查看讨论黑板（{disc_n} 条发言）</a>{_sc_txt}</div>')
 
     if task.id in PIPELINE_WAITING:
         action_block += (f'<div class="flash" style="background:#eef3ff;border-color:#a9c2f0;color:#26467f">'
@@ -2347,10 +2499,19 @@ async def task_detail(request: Request, task_id: int, db: Session = Depends(get_
         <button class="btn btn-red btn-sm" onclick="delTask()">🗑️ 删除任务</button>
       </div>
     </div>
+    {summary_html}
     {task_result_html}
     <h3 style="margin:20px 0 14px;color:#2c3e50">子任务</h3>
     {subs_html}
     <script>
+    async function genSummary() {{
+      const btn = event.target;
+      btn.disabled = true; btn.textContent = '生成中…（十几秒）';
+      const r = await fetch('/tasks/' + {task.id} + '/summarize', {{ method: 'POST', credentials: 'same-origin' }});
+      const d = await r.json().catch(() => ({{}}));
+      if (r.ok && d.ok) {{ location.reload(); }}
+      else {{ alert('❌ ' + (d.error || d.detail || r.status)); btn.disabled = false; btn.textContent = '重试'; }}
+    }}
     async function openShare() {{
       const r = await fetch('/tasks/' + {task.id} + '/share', {{ method: 'POST', credentials: 'same-origin' }});
       const d = await r.json().catch(() => ({{}}));
@@ -2392,12 +2553,13 @@ async def task_detail(request: Request, task_id: int, db: Session = Depends(get_
 
 
 # --------------------------------------------------------------------------- AI 流水线（v3.2）
+# v3.24（P0-2）：每步给固定小节模板 —— 格式统一了，五步产出才能横向比较、也好摘要
 AI_STEP_HINT = {
-    "需求分析": "先给需求要点与边界（含明确的非目标），再列验收标准，逐条编号。",
-    "方案设计": "给出技术方案：数据结构、接口/页面要点、关键取舍与风险，逐条编号。",
-    "执行处理": "按方案产出可落地内容：文件清单 + 关键代码片段或操作步骤，不要空话。",
-    "检查总结": "对照第一步的验收标准逐条核对，给出通过/未通过结论、遗留问题与改进建议。",
-    "财务审核": "按 1) 预计成本（人力/时间/资源，给出量化口径）2) 预算是否超支 3) 投入产出比与回本周期 4) 财务与合规风险提示，分四条作答；没有数据就用假设并标明假设。",
+    "需求分析": "严格按 5 个小节作答，标题就用：「1. 背景」「2. 目标」「3. 用户场景」「4. 功能清单」「5. 非功能与验收标准」，每节逐条编号。",
+    "方案设计": "严格按 5 个小节作答，标题就用：「1. 架构与模块」「2. 技术选型」「3. 数据模型」「4. 接口或页面」「5. 风险与取舍」，逐条编号。",
+    "执行处理": "严格按 3 个小节作答，标题就用：「1. 产出内容」（代码或步骤，要能直接复制）「2. 实现说明」「3. 自测结果」；不要空话。",
+    "检查总结": "严格按 4 个小节作答，标题就用：「1. 检查项」（对应第一步验收标准逐条）「2. 发现的问题」「3. 修复建议」「4. 验收结论」（写明通过/不通过）。",
+    "财务审核": "严格按 4 个小节作答，标题就用：「1. 预计成本」（给出量化口径）「2. 预算是否超支」「3. 投入产出比与回本周期」「4. 财务与合规风险」；没数据就用假设并标明。",
 }
 
 
@@ -2478,7 +2640,8 @@ async def _run_pipeline_body(task_id: int):
                 msg = "所有引擎都未配置密钥，无法执行"
                 db.query(SubTask).filter(SubTask.id == sub_id).update(
                     {SubTask.status: "failed", SubTask.failed_at: datetime.utcnow(),
-                     SubTask.error_message: msg}, synchronize_session=False)
+                     SubTask.error_message: msg, SubTask.error_type: classify_error(msg)},
+                    synchronize_session=False)
                 log_message(db, "AI 失败", f"「{sub_title}」{msg}", _user(db, creator_id), task_id, sub_id)
                 db.commit()
                 bump_fail_streak(db, task_id, msg)
@@ -2504,7 +2667,8 @@ async def _run_pipeline_body(task_id: int):
                 msg = (str(e) if isinstance(e, ai_engine.AIError) else f"{type(e).__name__}: {e}")[:1000]
                 db.query(SubTask).filter(SubTask.id == sub_id).update(
                     {SubTask.status: "failed", SubTask.failed_at: datetime.utcnow(),
-                     SubTask.error_message: msg}, synchronize_session=False)
+                     SubTask.error_message: msg, SubTask.error_type: classify_error(msg)},
+                    synchronize_session=False)
                 log_message(db, "AI 失败", f"「{sub_title}」调用 {display} 失败：{msg}",
                             _user(db, creator_id), task_id, sub_id)
                 db.commit()
@@ -2513,7 +2677,8 @@ async def _run_pipeline_body(task_id: int):
 
             db.query(SubTask).filter(SubTask.id == sub_id).update(
                 {SubTask.status: "completed", SubTask.completed_at: datetime.utcnow(),
-                 SubTask.result: text, SubTask.error_message: None},
+                 SubTask.result: text, SubTask.error_message: None,
+                 SubTask.format_ok: check_output_format(text)},
                 synchronize_session=False)
             log_message(db, "AI 产出", f"「{sub_title}」由 {display} 完成，产出 {len(text)} 字。{tip}",
                         _user(db, creator_id), task_id, sub_id)
@@ -2524,6 +2689,9 @@ async def _run_pipeline_body(task_id: int):
         if task:
             _maybe_complete_task(db, task, _user(db, creator_id))
             reset_fail_streak(db, task_id)
+            if task.status == "completed" and not task.summary:
+                # 自动写总结：慢一步没关系，失败也只是没总结，不影响任务已完成的事实
+                await write_task_summary(task_id)
     except Exception as e:
         print(f"⚠️  AI 流水线异常（task={task_id}）：{type(e).__name__}: {e}", file=sys.stderr)
     finally:
@@ -2807,6 +2975,10 @@ async def _run_discussion_body(task_id: int):
         db.commit()
         t = db.query(Task).filter(Task.id == task_id).first()
         if t:
+            _sc, _sn = score_discussion(db, task_id)
+            if _sc is not None:
+                t.disc_score, t.disc_notes = _sc, _sn
+                db.commit()
             settle_role_memory(db, t, project_id, engines)      # v3.13：按岗位沉淀，假端点标 mock
         reset_fail_streak(db, task_id)
         if t and t.status != "completed":
@@ -2816,6 +2988,38 @@ async def _run_discussion_body(task_id: int):
             db.commit()
     finally:
         db.close()
+
+
+def score_discussion(db: Session, task_id: int) -> tuple:
+    """P0-1 讨论质量评分：纯规则算，不花 token。
+    共识 30 / 数据支撑 25 / 争议解决 25 / 参与度 20。"""
+    rows = db.query(Discussion).filter(Discussion.task_id == task_id).all()
+    if not rows:
+        return None, ""
+    notes = []
+    has_final = any(r.stage == "final" for r in rows)
+    s1 = 30 if has_final else 0
+    notes.append(f"共识{'达成' if has_final else '未达成'}+{s1}")
+
+    pub = [r for r in rows if r.visibility == "public" and r.stage in ("understand", "consensus")]
+    with_num = [r for r in pub if sum(ch.isdigit() for ch in (r.content or "")) >= 5]
+    ratio = len(with_num) / len(pub) if pub else 0
+    s2 = 25 if ratio >= 0.3 else 10
+    notes.append(f"数据支撑 {len(with_num)}/{len(pub)}+{s2}")
+
+    has_debate = any(r.stage == "debate" for r in rows)
+    if not has_debate:
+        s3, d_txt = 15, "无争议"
+    elif has_final:
+        s3, d_txt = 25, "有争议已解决"
+    else:
+        s3, d_txt = 5, "有争议未解决"
+    notes.append(f"{d_txt}+{s3}")
+
+    speakers = {r.speaker for r in rows if r.speaker and r.speaker != "platform"}
+    s4 = min(20, round(len(speakers) / 5 * 20))
+    notes.append(f"参与 {len(speakers)}/5 岗+{s4}")
+    return s1 + s2 + s3 + s4, "；".join(notes)
 
 
 def platform_verdict(db: Session, task_id: int) -> str:

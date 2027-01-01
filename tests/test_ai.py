@@ -147,7 +147,9 @@ def main():
                 break
         check("3 个任务排队后全部跑完", done == 3, done)
         stats = _json.loads(httpx.get(args.mock_url.rstrip("/") + "/stats", timeout=10).text)
-        check("调用次数增加 15（3×5）", stats["calls"] - stats0["calls"] == 15, stats["calls"] - stats0["calls"])
+        # v3.24：每单跑完会多做一次「写总结」调用，所以是 3×(5+1)=18 次
+        _delta = stats["calls"] - stats0["calls"]
+        check("调用次数增加 18（3 单 × 5 步 + 3 次总结）", _delta == 18, _delta)
         check("同时调用数始终 ≤ 2（上限生效）", stats["max_seen"] <= 2, stats["max_seen"])
         # v3.8：提示词真带上了项目背景（不是只写在页面上）
         samples = stats.get("samples") or []
