@@ -48,7 +48,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ai as ai_engine
 
 # --------------------------------------------------------------------------- 配置
-APP_VERSION = "v3.39"
+APP_VERSION = "v3.40"
 
 # ---- 派发并发上限：防"点十下发四十次调用"把预算烧穿 ----
 # 同时最多跑几个任务；多出来的排队等前面跑完（不是拒绝，也不是静默丢弃）
@@ -2254,8 +2254,46 @@ def judge_review(text: str) -> tuple:
     return True, ""
 
 
+AC_RE = re.compile(r"AC[\s\-_]?(\d{1,2})")
+
+
+def review_check(step1_text: str, summary: str, strict_first: bool = True) -> tuple:
+    """v3.40：验收标准要能机械核对，不靠 AI 自己说「我通过了」。
+
+    返回 (是否通过, 问题清单, 该打回哪一步)。
+    规则：
+      1. 第 1 步没给出编号 AC（且还是第一轮）→ 打回「需求分析」补验收标准；
+      2. 检查总结漏了任何一条 AC 的逐条对照 → 打回「检查总结」补；
+      3. 以上都齐了，再按原来的文字判定（明确写不通过才返工）。
+    """
+    acs = []
+    for m in AC_RE.finditer(step1_text or ""):
+        n = int(m.group(1))
+        if 1 <= n <= 99 and n not in acs:
+            acs.append(n)
+    if not acs:
+        if strict_first:
+            return (False,
+                    "第 1 步「需求分析」没有给出编号验收标准（AC-1、AC-2…），第 5 步无法逐条核对。"
+                    "请先在需求分析里补齐编号 AC，再往下检查。", "需求分析")
+        ok, issues = judge_review(summary)
+        return ok, issues, ("检查总结" if not ok else "")
+    missing = []
+    for n in acs:
+        if not re.search(rf"AC[\s\-_]?{n}\b[^\n]{{0,40}}(通过|不通过)", summary or ""):
+            missing.append(n)
+    if missing:
+        return (False,
+                "检查总结缺少逐条核对：" + "、".join(f"AC-{n}" for n in missing) +
+                "。每条 AC 必须单独写一行「AC-n：通过/不通过 —— 证据：…」。", "检查总结")
+    ok, issues = judge_review(summary)
+    return ok, issues, ("检查总结" if not ok else "")
+
+
 def _review_target(issues: str) -> str:
     """往回打给谁：问题在"怎么写"就回方案设计，问题在"没做/没代码"就回执行处理。"""
+    if any(w in (issues or "") for w in ("验收标准", "AC-", "AC 缺失")):
+        return "需求分析"
     if any(w in (issues or "") for w in ("代码", "实现", "未实现", "函数", "片段", "跑不通")):
         return "执行处理"
     return "方案设计"
@@ -3010,7 +3048,10 @@ async def task_detail(request: Request, task_id: int, db: Session = Depends(get_
 # --------------------------------------------------------------------------- AI 流水线（v3.2）
 # v3.24（P0-2）：每步给固定小节模板 —— 格式统一了，六步产出才能横向比较、也好摘要
 AI_STEP_HINT = {
-    "需求分析": "严格按 5 个小节作答，标题就用：「1. 背景」「2. 目标」「3. 用户场景」「4. 功能清单」「5. 非功能与验收标准」，每节逐条编号。",
+    "需求分析": ("严格按 5 个小节作答，标题就用：「1. 背景」「2. 目标」「3. 用户场景」「4. 功能清单」「5. 非功能与验收标准」，每节逐条编号。"
+               "**第 1 小节之后必须单独给出「验收标准」清单，每条一行、以 `AC-1`、`AC-2` 这样的编号开头**，"
+               "每条都要写成能被外部检查的判定句（做什么、看什么结果、在哪看得到），"
+               "禁止写「体验良好」「性能达标」这类没法核对的话；后面每一步都会围着这些 AC 编号交作业。"),
     "方案设计": "严格按 5 个小节作答，标题就用：「1. 架构与模块」「2. 技术选型」「3. 数据模型」「4. 接口或页面」「5. 风险与取舍」，逐条编号。",
     "执行处理": ("严格按 3 个小节作答，标题就用：「1. 产出内容」（代码或步骤，要能直接复制）「2. 实现说明」「3. 自测结果」；不要空话。"
                "没拿到真实文件、代码或数据时，不许凭空编："
@@ -3025,7 +3066,9 @@ AI_STEP_HINT = {
                "然后严格按 4 个小节作答，标题就用：「1. 执行步骤」（命令/脚本/工具与参数，要能直接复制）"
                "「2. 执行结果」（真跑就贴真实输出并给取数来源；没跑就写未执行原因）"
                "「3. 遇到的问题与处理」「4. 下一步建议」。"),
-    "检查总结": ("严格按 4 个小节作答，标题就用：「1. 检查项」（对应第一步验收标准逐条）「2. 发现的问题」「3. 修复建议」「4. 验收结论」（写明通过/不通过）。"
+    "检查总结": ("严格按 4 个小节作答，标题就用：「1. 逐条核对」（把第一步给出的每条 AC 编号各写一行，格式固定为 "
+               "`AC-1：通过 / 不通过 —— 证据：…`，一条都不许漏；没有编号可对时写「AC 缺失」）"
+               "「2. 发现的问题」「3. 修复建议」「4. 验收结论」（写明通过/不通过）。"
                "如果上游产出是占位符、伪代码，或者明说了缺材料：验收结论直接写「材料不足 · 不具备验收条件」，"
                "在第 2 小节列出到底缺什么材料，不要逐条去挑伪代码的毛病 —— 那只会让返工空转、白烧 token。"),
     "财务审核": "严格按 4 个小节作答，标题就用：「1. 预计成本」（给出量化口径）「2. 预算是否超支」「3. 投入产出比与回本周期」「4. 财务与合规风险」；没数据就用假设并标明。",
@@ -3306,10 +3349,15 @@ async def _run_pipeline_body(task_id: int):
                 db.commit()
                 prev.append((sub_title, text))
                 if sub_title == "检查总结":
-                    _ok, _issues = judge_review(text)
+                    # v3.40：先按编号 AC 机械核对（第 1 步给的验收标准逐条对上了没有），
+                    # 再走原来的文字判定。缺 AC 只给一次补写机会，第二轮不再卡格式，免得白烧 token。
+                    _first = next((r for t, r in prev if t == "需求分析"), "")
+                    _ok, _issues, _target = review_check(_first, text,
+                                                        strict_first=(review_round == 0))
                     if not _ok:
                         if review_round < MAX_REVIEW_ROUNDS:
-                            _redo_to, _redo_issues = _review_target(_issues), _issues
+                            _redo_to = _target or _review_target(_issues)
+                            _redo_issues = _issues
                             break
                         else:
                             _unpassed = _issues      # 返工额度用完还不过，记下来挂红条
