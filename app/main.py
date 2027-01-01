@@ -48,7 +48,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ai as ai_engine
 
 # --------------------------------------------------------------------------- 配置
-APP_VERSION = "v3.35"
+APP_VERSION = "v3.36"
 
 # ---- 派发并发上限：防"点十下发四十次调用"把预算烧穿 ----
 # 同时最多跑几个任务；多出来的排队等前面跑完（不是拒绝，也不是静默丢弃）
@@ -894,6 +894,35 @@ PAGE_SHELL = """<!DOCTYPE html>
 __NOTICE__
 __BODY__
 </div>
+<script>
+/* v3.36：全站通用的一键复制。按钮写 data-copy="块 id"，
+   复制成功后 15 秒内不再自动刷新（配合各页面的刷新闸门）。 */
+async function copyEl(btn) {
+  var id = btn.getAttribute('data-copy');
+  var el = document.getElementById(id);
+  if (!el) return;
+  var txt = el.innerText || el.textContent || '';
+  if (!txt.trim()) { alert('这块还没有内容可复制'); return; }
+  var ok = false;
+  try { await navigator.clipboard.writeText(txt); ok = true; } catch (e) { ok = false; }
+  if (!ok) {
+    var ta = document.createElement('textarea');
+    ta.value = txt; ta.style.position = 'fixed'; ta.style.top = '-1000px';
+    document.body.appendChild(ta); ta.focus(); ta.select();
+    try { ok = document.execCommand('copy'); } catch (e) { ok = false; }
+    document.body.removeChild(ta);
+    if (!ok) { alert('复制没成功：长按选中文字后手动复制'); return; }
+  }
+  window.__copyHoldUntil = Date.now() + 15000;
+  if (btn.__oldText === undefined) btn.__oldText = btn.textContent;
+  btn.textContent = '✅ 已复制';
+  setTimeout(function () { btn.textContent = btn.__oldText; }, 1800);
+}
+document.addEventListener('click', function (e) {
+  var b = e.target.closest ? e.target.closest('[data-copy]') : null;
+  if (b) { e.preventDefault(); copyEl(b); }
+});
+</script>
 </body>
 </html>"""
 
@@ -2754,33 +2783,6 @@ async def task_detail(request: Request, task_id: int, db: Session = Depends(get_
       if (r.ok && d.url) {{ location.href = d.url; }}
       else {{ alert('❌ ' + (d.detail || r.status)); }}
     }}
-    async function copyEl(btn) {{
-      // v3.35：长产出不再靠长按手选 —— 手机上一边选一边被 8 秒刷新清掉，复制不完
-      const id = btn.getAttribute('data-copy');
-      const el = document.getElementById(id);
-      if (!el) return;
-      const txt = el.innerText || el.textContent || '';
-      if (!txt.trim()) {{ alert('这块还没有内容可复制'); return; }}
-      let ok = false;
-      try {{ await navigator.clipboard.writeText(txt); ok = true; }} catch (e) {{ ok = false; }}
-      if (!ok) {{
-        const ta = document.createElement('textarea');
-        ta.value = txt;
-        ta.style.position = 'fixed'; ta.style.top = '-1000px';
-        document.body.appendChild(ta); ta.focus(); ta.select();
-        try {{ ok = document.execCommand('copy'); }} catch (e) {{ ok = false; }}
-        document.body.removeChild(ta);
-        if (!ok) {{ alert('复制没成功：长按选中文字后手动复制'); return; }}
-      }}
-      window.__copyHoldUntil = Date.now() + 15000;
-      if (btn.__oldText === undefined) btn.__oldText = btn.textContent;
-      btn.textContent = '✅ 已复制';
-      setTimeout(function () {{ btn.textContent = btn.__oldText; }}, 1800);
-    }}
-    document.addEventListener('click', function (e) {{
-      const b = e.target.closest ? e.target.closest('[data-copy]') : null;
-      if (b) {{ e.preventDefault(); copyEl(b); }}
-    }});
     async function act(url) {{
       const btn = event.target;
       if (btn && btn.disabled) return;
@@ -4283,11 +4285,15 @@ def _discuss_page_body(db: Session, task: Task) -> str:
         vis = "" if r.visibility == "public" else ' <span class="badge" style="background:#95a5a6">本岗频道</span>'
         who = "主持人（平台）" if r.speaker == "platform" else _role_display(r.speaker)
         body = esc(r.content or "").replace("\n", "<br>")
+        # v3.36：每条发言可单独复制（黑板页也会自动刷新，选字一样会被刷掉）
+        _did = f"dsp-{r.id}"
         out.append(
             f'<div class="card" style="border-left:4px solid {color}">'
             f'<div style="color:#7f8c8d;font-size:13px">第 {r.round_no} 轮 · {stage_name.get(r.stage, r.stage)}'
             f' · {esc(who)}{vis}</div>'
-            f'<div style="margin-top:8px;line-height:1.7">{body}</div></div>')
+            f'<div id="{_did}" style="margin-top:8px;line-height:1.7">{body}</div>'
+            f'<div style="margin-top:8px"><button class="btn btn-ghost btn-sm" data-copy="{_did}">📋 复制这条</button></div>'
+            f'</div>')
     return "".join(out)
 
 
@@ -4309,7 +4315,8 @@ async def discuss_page(request: Request, task_id: int, db: Session = Depends(get
         '定稿权在平台，按「方案听架构、成本听财务、验收听测试」合成，不由单个岗位自定。</p>'
         f'<p style="color:#7f8c8d">岗位频道的发言只有该岗位自己和主持人看得到 —— 开发看代码、财务看钱，互不看细节。{running}</p>'
         '<p><a href="/tasks/' + str(task_id) + '">← 回任务</a></p>'
-        '</div>' + _discuss_page_body(db, task))
+        '<div style="margin-top:6px"><button class="btn btn-ghost btn-sm" data-copy="board">📋 复制黑板全文</button></div>'
+        '</div>' + '<div id="board">' + _discuss_page_body(db, task) + '</div>')
     return render("讨论 · " + task.title, body, user, notice_from(request), "/tasks")
 
 
