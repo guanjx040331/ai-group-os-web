@@ -28,7 +28,12 @@ MAX_RESULT_CHARS = 5000
 
 
 class AIError(Exception):
-    """任何可归因于配置/网络/上游的失败，都用它抛出，message 原样进 error_message。"""
+    """任何可归因于配置/网络/上游的失败，都用它抛出，message 原样进 error_message。
+    v3.38：带上上游 HTTP 状态码，调用方据此判断「换一家引擎再试」还是「直接判失败」。"""
+
+    def __init__(self, message: str = "", status=None):
+        super().__init__(message)
+        self.status = status
 
 
 SPECS = {
@@ -258,6 +263,17 @@ def pick(preferred: str) -> tuple:
     return None, False
 
 
+def fallback_candidates(failed: str) -> list:
+    """v3.38：某家被限流/5xx/超时后，后面还有哪些家可以接着试（已配密钥、且不是刚失败那家）。"""
+    out = []
+    for cand in FALLBACK_ORDER:
+        if cand == failed or cand in out:
+            continue
+        if configured(cand):
+            out.append(cand)
+    return out
+
+
 def any_configured() -> list:
     return [n for n in SPECS if configured(n)]
 
@@ -414,9 +430,9 @@ async def chat(name: str, prompt: str, system: str = "你是一个严谨的软�
 
             raise AIError(f"{s['display']} 适配类型 {kind} 未实现")
     except httpx.TimeoutException:
-        raise AIError(f"{s['display']} 调用超时（>{int(AI_TIMEOUT)}s）")
+        raise AIError(f"{s['display']} 调用超时（>{int(AI_TIMEOUT)}s）", status=408)
     except httpx.HTTPError as e:
-        raise AIError(f"{s['display']} 网络错误：{type(e).__name__}")
+        raise AIError(f"{s['display']} 网络错误：{type(e).__name__}", status=0)
 
 
 async def _post_retry(client: "httpx.AsyncClient", url: str, **kw) -> httpx.Response:
@@ -436,10 +452,10 @@ def _json_or_error(r: httpx.Response, name: str) -> dict:
     if r.status_code == 429:
         body = (r.text or "").strip().replace("\n", " ")[:160]
         raise AIError(f"{s['display']} 被限流（429）：{body}。免费档模型高峰期会这样，"
-                      f"已自动重试 {AI_RETRY_TIMES} 次仍不通，稍等再试或换付费模型。")
+                      f"已自动重试 {AI_RETRY_TIMES} 次仍不通，稍等再试或换付费模型。", status=429)
     if r.status_code >= 400:
         body = (r.text or "").strip().replace("\n", " ")[:200]
-        raise AIError(f"{s['display']} 接口返回 {r.status_code}：{body}")
+        raise AIError(f"{s['display']} 接口返回 {r.status_code}：{body}", status=r.status_code)
     try:
         return r.json()
     except ValueError:

@@ -48,7 +48,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ai as ai_engine
 
 # --------------------------------------------------------------------------- 配置
-APP_VERSION = "v3.37"
+APP_VERSION = "v3.38"
 
 # ---- 派发并发上限：防"点十下发四十次调用"把预算烧穿 ----
 # 同时最多跑几个任务；多出来的排队等前面跑完（不是拒绝，也不是静默丢弃）
@@ -2348,8 +2348,21 @@ async def write_task_summary(task_id: int) -> dict:
         actual, _ = ai_engine.pick("glm")
         if not actual:
             return _fail("没有可用的 AI 引擎（未配置密钥）")
-        usage = {}
-        text = await ai_engine.chat(actual, _summary_prompt(task, rows), usage_out=usage)
+        # v3.38：总结以前写死 glm，glm 一 429 总结就红。现在换下一家已配密钥的接着写。
+        text, usage = "", {}
+        _cands = [actual] + ai_engine.fallback_candidates(actual)
+        for _i, cand in enumerate(_cands):
+            usage = {}
+            try:
+                text = await ai_engine.chat(cand, _summary_prompt(task, rows), usage_out=usage)
+                actual = cand
+                break
+            except Exception as e:
+                _switch = (isinstance(e, ai_engine.AIError)
+                           and (e.status in ai_engine.RETRY_STATUS or e.status in (0, 408)))
+                if _switch and _i < len(_cands) - 1:
+                    continue
+                raise
         text = (text or "").strip()
         if not text:
             return _fail("AI 返回了空内容")
@@ -3223,35 +3236,55 @@ async def _run_pipeline_body(task_id: int):
                     return
                 display = ai_engine.SPECS.get(actual, {}).get("display", actual)
                 planned_display = ai_engine.SPECS.get(planned, {}).get("display", planned)
+                _extra = ("" if sub_title in AI_STEP_HINT
+                          else ((agent.capability_profile or "") if agent else ""))
+                _prompt = _ai_prompt_raw(task_title, task_desc, sub_title, prev,
+                                         project_ctx, review_ctx, _extra)
 
-                db.query(SubTask).filter(SubTask.id == sub_id).update(
-                    {SubTask.status: "in_progress", SubTask.started_at: datetime.now(),
-                     SubTask.provider: actual}, synchronize_session=False)
-                tip = f"（原定 {planned_display} 未配密钥，按回退顺序改用 {display}）" if fellback else ""
-                log_message(db, "AI 呼叫", f"「{sub_title}」交给 {display} 执行{tip}。",
-                            _user(db, creator_id), task_id, sub_id)
-                db.commit()
-
-                try:
-                    usage = {}
-                    _extra = ("" if sub_title in AI_STEP_HINT
-                              else ((agent.capability_profile or "") if agent else ""))
-                    text = await ai_engine.chat(actual, _ai_prompt_raw(task_title, task_desc, sub_title, prev,
-                                                                         project_ctx, review_ctx, _extra),
-                                                usage_out=usage)
-                    record_usage(db, task_id=task_id, user_id=creator_id, engine=actual, step=sub_title,
-                                 usage=usage, cap=FINANCE_MAX_TOKENS if sub_title == "财务审核" else 0)
-                except Exception as e:
-                    msg = (str(e) if isinstance(e, ai_engine.AIError) else f"{type(e).__name__}: {e}")[:1000]
+                # v3.38：这一家被限流/5xx/超时，就换下一家已配密钥的引擎接着试，
+                # 不再一次 429 就把整条流水线判死。换过谁、为什么换，全部写进流水与子任务卡片。
+                candidates = [actual] + ai_engine.fallback_candidates(actual)
+                text, usage, _err = None, {}, ""
+                for ci, cand in enumerate(candidates):
+                    cdisp = ai_engine.SPECS.get(cand, {}).get("display", cand)
+                    if ci == 0:
+                        tip = f"（原定 {planned_display} 未配密钥，按回退顺序改用 {cdisp}）" if fellback else ""
+                        log_message(db, "AI 呼叫", f"「{sub_title}」交给 {cdisp} 执行{tip}。",
+                                    _user(db, creator_id), task_id, sub_id)
+                    else:
+                        log_message(db, "AI 回退",
+                                    f"「{sub_title}」{ai_engine.SPECS.get(candidates[ci-1], {}).get('display', candidates[ci-1])}"
+                                    f"不可用（{_err[:120]}），自动改用 {cdisp} 重试。",
+                                    _user(db, creator_id), task_id, sub_id)
                     db.query(SubTask).filter(SubTask.id == sub_id).update(
-                        {SubTask.status: "failed", SubTask.failed_at: datetime.now(),
-                         SubTask.error_message: msg, SubTask.error_type: classify_error(msg)},
-                        synchronize_session=False)
-                    log_message(db, "AI 失败", f"「{sub_title}」调用 {display} 失败：{msg}",
-                                _user(db, creator_id), task_id, sub_id)
+                        {SubTask.status: "in_progress", SubTask.started_at: datetime.now(),
+                         SubTask.provider: cand}, synchronize_session=False)
                     db.commit()
-                    bump_fail_streak(db, task_id, f"「{sub_title}」{msg}")
-                    return
+                    try:
+                        usage = {}
+                        text = await ai_engine.chat(cand, _prompt, usage_out=usage)
+                        actual, display = cand, cdisp
+                        tip = ("" if ci == 0 else f"（前一家不可用，已自动改用 {cdisp} 完成）")
+                        record_usage(db, task_id=task_id, user_id=creator_id, engine=cand, step=sub_title,
+                                     usage=usage, cap=FINANCE_MAX_TOKENS if sub_title == "财务审核" else 0)
+                        break
+                    except Exception as e:
+                        _err = (str(e) if isinstance(e, ai_engine.AIError)
+                                else f"{type(e).__name__}: {e}")[:1000]
+                        _switch = (isinstance(e, ai_engine.AIError)
+                                   and (e.status in ai_engine.RETRY_STATUS or e.status in (0, 408)))
+                        if _switch and ci < len(candidates) - 1:
+                            continue                      # 换下一家
+                        msg = _err
+                        db.query(SubTask).filter(SubTask.id == sub_id).update(
+                            {SubTask.status: "failed", SubTask.failed_at: datetime.now(),
+                             SubTask.error_message: msg, SubTask.error_type: classify_error(msg)},
+                            synchronize_session=False)
+                        log_message(db, "AI 失败", f"「{sub_title}」调用 {cdisp} 失败：{msg}",
+                                    _user(db, creator_id), task_id, sub_id)
+                        db.commit()
+                        bump_fail_streak(db, task_id, f"「{sub_title}」{msg}")
+                        return
 
                 db.query(SubTask).filter(SubTask.id == sub_id).update(
                     {SubTask.status: "completed", SubTask.completed_at: datetime.now(),
@@ -3488,8 +3521,20 @@ async def _discuss_once(db_factory, task_id: int, role: str, stage: str, round_n
         prompt = _discuss_prompt(task, project_ctx, role, stage, round_no, board)
         usage = {}
         try:
-            async with call_semaphore():        # 全局在飞请求上限，别一次把免费额度打穿
-                text = await ai_engine.chat(actual, prompt, usage_out=usage)
+            _cands = [actual] + ai_engine.fallback_candidates(actual)
+            for _i, _c in enumerate(_cands):
+                try:
+                    usage = {}
+                    async with call_semaphore():    # 全局在飞请求上限，别一次把免费额度打穿
+                        text = await ai_engine.chat(_c, prompt, usage_out=usage)
+                    actual = _c
+                    break
+                except Exception as _e:
+                    _sw = (isinstance(_e, ai_engine.AIError)
+                           and (_e.status in ai_engine.RETRY_STATUS or _e.status in (0, 408)))
+                    if _sw and _i < len(_cands) - 1:
+                        continue
+                    raise
         except Exception as e:
             msg = (str(e) if isinstance(e, ai_engine.AIError) else f"{type(e).__name__}: {e}")[:500]
             # v3.16 修正：这里原来会把 fail_streak 清成 0。后果是任务已经熔断、计数却被抹掉，
