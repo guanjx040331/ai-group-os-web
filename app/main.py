@@ -48,7 +48,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ai as ai_engine
 
 # --------------------------------------------------------------------------- 配置
-APP_VERSION = "v3.36"
+APP_VERSION = "v3.37"
 
 # ---- 派发并发上限：防"点十下发四十次调用"把预算烧穿 ----
 # 同时最多跑几个任务；多出来的排队等前面跑完（不是拒绝，也不是静默丢弃）
@@ -288,6 +288,10 @@ class Agent(Base):
     provider = Column(String, nullable=True)
     capability_profile = Column(Text)
     status = Column(String, default="active")
+    # v3.37：自定义岗位。in_pipeline=1 时该岗位会作为额外一步插进流水线，插在哪由 step_after 决定
+    in_pipeline = Column(Integer, default=0)
+    step_after = Column(String, default="")
+    step_title = Column(String, default="")
     created_at = Column(DateTime, default=datetime.now)
     subtasks = relationship("SubTask", back_populates="agent")
 
@@ -967,7 +971,8 @@ def render(title: str, body: str, user: Optional[User] = None, notice: str = "",
 # v3 新增列。旧库（线上那份）不会有这些列，必须在线补齐，否则 ORM 一查就 no such column。
 REQUIRED_COLUMNS = {
     "users": [("token_version", "INTEGER DEFAULT 0"), ("last_read_at", "DATETIME")],
-    "agents": [("provider", "TEXT")],
+    "agents": [("provider", "TEXT"), ("in_pipeline", "INTEGER DEFAULT 0"),
+               ("step_after", "TEXT"), ("step_title", "TEXT")],
     "projects": [("webhook_token", "TEXT")],
     "routines": [("executor", "TEXT")],
     "tasks": [("result", "TEXT"), ("completed_at", "DATETIME"), ("timeout_notified_at", "DATETIME"),
@@ -1820,16 +1825,82 @@ async def logout():
 
 
 # --------------------------------------------------------------------------- AI 员工
+INPUT_CSS = 'width:100%;padding:10px;border:1px solid #ccd;border-radius:8px;font-size:15px'
+LABEL_CSS = 'display:block;margin:10px 0 4px;font-weight:600'
+
+
+def _engine_options(cur: str) -> str:
+    out = [f'<option value=""{" selected" if not cur else ""}>未绑定</option>']
+    for k, v in ai_engine.SPECS.items():
+        out.append(f'<option value="{esc(k)}"{" selected" if cur == k else ""}>{esc(v["display"])}</option>')
+    return "".join(out)
+
+
+def _step_after_options(cur: str) -> str:
+    """自定义岗位插在哪一步之后。财务审核放最后，所以「末尾」就是所有步骤之后。"""
+    out = []
+    for r, t, _ in DISPATCH_PLAN:
+        out.append(f'<option value="{esc(r)}"{" selected" if cur == r else ""}>「{esc(t)}」之后</option>')
+    return "".join(out)
+
+
 @app.get("/agents", response_class=HTMLResponse)
 async def agents_page(request: Request, db: Session = Depends(get_db)):
     user = get_user_optional(request, db)
     if not user:
         return goto_login()
+    admin = is_admin(user)
+    base_roles = {r: t for r, t, _ in DISPATCH_PLAN}
     cards = ""
     for a in db.query(Agent).order_by(Agent.id).all():
         done = db.query(SubTask).filter(SubTask.assigned_to == a.id, SubTask.status == "completed").count()
         live = db.query(SubTask).filter(SubTask.assigned_to == a.id, SubTask.status == "in_progress").count()
         color = "#27ae60" if a.status == "active" else "#e74c3c"
+        is_base = (a.role or "") in base_roles
+        if is_base:
+            pos = f'流水线固定步骤：{esc(base_roles[a.role])}'
+        elif a.in_pipeline:
+            after = dict((r, t) for r, t, _ in DISPATCH_PLAN).get(a.step_after or "", "")
+            pos = f'自定义 · 参加流水线：插在{("「" + esc(after) + "」之后") if after else "末尾"}，步骤名「{esc(a.step_title or a.name)}」'
+        else:
+            pos = '自定义 · 不参加流水线（只在讨论模式上黑板）'
+        edit = ""
+        if admin:
+            role_input = (f'<p class="muted">角色 <code>{esc(a.role)}</code>（固定岗位，键名不可改，否则历史子任务对不上）</p>'
+                          if is_base else
+                          f'<label style="{LABEL_CSS}">角色键名</label>'
+                          f'<input name="role" value="{esc(a.role)}" style="{INPUT_CSS}">')
+            pipe = ""
+            if not is_base:
+                pipe = (f'<label style="{LABEL_CSS}">是否参加流水线</label>'
+                        f'<select name="in_pipeline" style="{INPUT_CSS}">'
+                        f'<option value="0"{" selected" if not a.in_pipeline else ""}>不参加（只上讨论黑板）</option>'
+                        f'<option value="1"{" selected" if a.in_pipeline else ""}>参加（多跑一步）</option></select>'
+                        f'<label style="{LABEL_CSS}">插在哪一步之后</label>'
+                        f'<select name="step_after" style="{INPUT_CSS}">{_step_after_options(a.step_after or "")}</select>'
+                        f'<label style="{LABEL_CSS}">这一步在页面上叫什么</label>'
+                        f'<input name="step_title" value="{esc(a.step_title or "")}" placeholder="留空就用岗位名" style="{INPUT_CSS}">')
+            edit = f"""
+            <details style="margin-top:10px">
+              <summary style="cursor:pointer;color:#3498db;font-size:15px">✏️ 编辑这个岗位</summary>
+              <form method="post" action="/agents/{a.id}/update" style="margin-top:8px">
+                <label style="{LABEL_CSS}">岗位名称</label>
+                <input name="name" value="{esc(a.name)}" required style="{INPUT_CSS}">
+                {role_input}
+                <label style="{LABEL_CSS}">职责（会作为这一步的写作要求）</label>
+                <textarea name="capability_profile" rows="3" style="{INPUT_CSS}">{esc(a.capability_profile or "")}</textarea>
+                <label style="{LABEL_CSS}">用哪个引擎</label>
+                <select name="provider" style="{INPUT_CSS}">{_engine_options(a.provider or "")}</select>
+                {pipe}
+                <div style="display:flex;gap:8px;margin-top:12px">
+                  <button class="btn btn-green" style="flex:1">保存</button>
+                </div>
+              </form>
+              <form method="post" action="/agents/{a.id}/toggle" style="margin-top:8px">
+                <button class="btn btn-sm" style="width:100%;background:{'#e67e22' if a.status == 'active' else '#27ae60'}">
+                  {'停用这个岗位' if a.status == 'active' else '启用这个岗位'}</button>
+              </form>
+            </details>"""
         cards += f"""
         <div class="list-item">
           <div class="row"><h3>{esc(a.name)}</h3><span class="badge" style="background:{color}">{esc(a.status)}</span></div>
@@ -1837,11 +1908,111 @@ async def agents_page(request: Request, db: Session = Depends(get_db)):
           <p class="muted"><strong>引擎：</strong>{esc(ai_engine.SPECS.get(a.provider or '', {}).get('display', '未绑定'))}
             {'' if ai_engine.configured(a.provider or '') else '（密钥未配置）'}</p>
           <p class="muted"><strong>能力：</strong>{esc(a.capability_profile or '')}</p>
+          <p class="muted">{pos}</p>
           <div class="meta"><span>已完成 {done}</span><span>进行中 {live}</span></div>
+          {edit}
         </div>
         """
-    body = f'<h2 style="margin-bottom:16px;color:#2c3e50">AI 员工（{db.query(Agent).count()}）</h2>{cards}'
+    add_form = ""
+    if admin:
+        add_form = f"""
+        <div class="card" style="margin-bottom:18px">
+          <h3 style="margin-bottom:6px">+ 新增岗位</h3>
+          <p class="muted">加进来之后：勾选「参加流水线」就会在派发时多跑一步；不勾选则只在讨论模式上黑板发言。</p>
+          <form method="post" action="/agents/new">
+            <label style="{LABEL_CSS}">岗位名称（中文，页面上显示的就是它）</label>
+            <input name="name" required placeholder="例如：合规审核" style="{INPUT_CSS}">
+            <label style="{LABEL_CSS}">角色键名（英文，用于内部识别，建好后不建议再改）</label>
+            <input name="role" required placeholder="例如：compliance" style="{INPUT_CSS}">
+            <label style="{LABEL_CSS}">职责（这一步要做到什么，会直接作为写作要求发给 AI）</label>
+            <textarea name="capability_profile" rows="3" placeholder="例如：核对方案是否触碰监管红线，列出具体条款与整改建议" style="{INPUT_CSS}"></textarea>
+            <label style="{LABEL_CSS}">用哪个引擎</label>
+            <select name="provider" style="{INPUT_CSS}">{_engine_options('')}</select>
+            <label style="{LABEL_CSS}">是否参加流水线</label>
+            <select name="in_pipeline" style="{INPUT_CSS}">
+              <option value="0" selected>不参加（只上讨论黑板）</option>
+              <option value="1">参加（多跑一步）</option>
+            </select>
+            <label style="{LABEL_CSS}">插在哪一步之后</label>
+            <select name="step_after" style="{INPUT_CSS}">{_step_after_options('tester')}</select>
+            <label style="{LABEL_CSS}">这一步在页面上叫什么（留空用岗位名）</label>
+            <input name="step_title" placeholder="例如：合规复核" style="{INPUT_CSS}">
+            <button class="btn btn-green" style="width:100%;margin-top:14px">创建岗位</button>
+          </form>
+        </div>
+        """
+    body = (f'<h2 style="margin-bottom:16px;color:#2c3e50">AI 员工（{db.query(Agent).count()}）</h2>'
+            f'{add_form}{cards}')
     return render("AI 员工", body, user, notice_from(request), "/agents")
+
+
+@app.post("/agents/new")
+async def agent_create(request: Request, db: Session = Depends(get_db)):
+    me = get_user_optional(request, db)
+    if not is_admin(me):
+        return RedirectResponse("/login", status_code=303)
+    form = await request.form()
+    name = (form.get("name") or "").strip()
+    role = (form.get("role") or "").strip().lower().replace(" ", "_")[:40]
+    if not name or not role:
+        return RedirectResponse("/agents?err=岗位名称和角色键名都要填", status_code=303)
+    if db.query(Agent).filter(Agent.role == role).first():
+        return RedirectResponse(f"/agents?err=角色键名「{role}」已存在，换一个", status_code=303)
+    a = Agent(name=name[:40], role=role, capability_profile=(form.get("capability_profile") or "").strip(),
+              provider=(form.get("provider") or "").strip() or None, status="active",
+              in_pipeline=1 if (form.get("in_pipeline") or "0") == "1" else 0,
+              step_after=(form.get("step_after") or "").strip()[:40],
+              step_title=(form.get("step_title") or "").strip()[:40])
+    db.add(a)
+    db.commit()
+    audit(db, me, "新增岗位", "agent", a.id, f"{a.name}（{a.role}）", request)
+    db.commit()
+    return RedirectResponse(f"/agents?ok=已新增岗位「{a.name}」", status_code=303)
+
+
+@app.post("/agents/{agent_id}/update")
+async def agent_update(agent_id: int, request: Request, db: Session = Depends(get_db)):
+    me = get_user_optional(request, db)
+    if not is_admin(me):
+        return RedirectResponse("/login", status_code=303)
+    a = db.query(Agent).filter(Agent.id == agent_id).first()
+    if not a:
+        raise HTTPException(status_code=404, detail="岗位不存在")
+    form = await request.form()
+    base_roles = {r for r, _, _ in DISPATCH_PLAN}
+    new_role = (form.get("role") or "").strip().lower().replace(" ", "_")[:40]
+    if a.role not in base_roles and new_role and new_role != a.role:
+        if db.query(Agent).filter(Agent.role == new_role, Agent.id != a.id).first():
+            return RedirectResponse(f"/agents?err=角色键名「{new_role}」已存在", status_code=303)
+        a.role = new_role
+    a.name = (form.get("name") or a.name).strip()[:40]
+    a.capability_profile = (form.get("capability_profile") or "").strip()
+    a.provider = (form.get("provider") or "").strip() or None
+    if a.role not in base_roles:
+        a.in_pipeline = 1 if (form.get("in_pipeline") or "0") == "1" else 0
+        a.step_after = (form.get("step_after") or "").strip()[:40]
+        a.step_title = (form.get("step_title") or "").strip()[:40]
+    db.commit()
+    audit(db, me, "修改岗位", "agent", a.id, f"{a.name}（{a.role}）", request)
+    db.commit()
+    return RedirectResponse(f"/agents?ok=岗位「{a.name}」已更新（只影响之后派发的任务）", status_code=303)
+
+
+@app.post("/agents/{agent_id}/toggle")
+async def agent_toggle(agent_id: int, request: Request, db: Session = Depends(get_db)):
+    me = get_user_optional(request, db)
+    if not is_admin(me):
+        return RedirectResponse("/login", status_code=303)
+    a = db.query(Agent).filter(Agent.id == agent_id).first()
+    if not a:
+        raise HTTPException(status_code=404, detail="岗位不存在")
+    if (a.role or "") in {r for r, _, _ in DISPATCH_PLAN}:
+        return RedirectResponse("/agents?err=固定岗位不能停用，否则派发会缺角色；改职责或引擎即可", status_code=303)
+    a.status = "inactive" if (a.status or "active") == "active" else "active"
+    db.commit()
+    audit(db, me, "启停岗位", "agent", a.id, f"{a.name} → {a.status}", request)
+    db.commit()
+    return RedirectResponse(f"/agents?ok=岗位「{a.name}」已{'停用' if a.status == 'inactive' else '启用'}", status_code=303)
 
 
 # --------------------------------------------------------------------------- 任务列表
@@ -2849,6 +3020,41 @@ def _active_agents(db: Session) -> dict:
     return {a.role: a for a in db.query(Agent).filter(Agent.status == "active").all()}
 
 
+# v3.37：自定义岗位。固定 6 步的先后次序用锚点表示，自定义岗位按 step_after 插进去。
+STEP_ANCHORS = {r: (i + 1) * 10 for i, (r, _, _) in enumerate(DISPATCH_PLAN)}
+
+
+def pipeline_plan(db: Session) -> list:
+    """整条流水线的步骤表：(role, 子任务标题, 说明)。
+    没有任何自定义岗位时，返回结果与 DISPATCH_PLAN 完全一致 —— 老任务、老测试不受影响。"""
+    plan = list(DISPATCH_PLAN)
+    base_roles = {r for r, _, _ in DISPATCH_PLAN}
+    try:
+        customs = (db.query(Agent)
+                   .filter(Agent.status == "active", Agent.in_pipeline == 1)
+                   .order_by(Agent.id).all())
+    except Exception:
+        return plan                      # 老库还没迁移好时退回固定 6 步，不报错
+    for a in customs:
+        role = (a.role or "").strip()
+        if not role or role in base_roles:
+            continue
+        title = (a.step_title or a.name or role).strip()[:40]
+        desc = (a.capability_profile or "按该岗位职责完成本步骤").strip()[:200]
+        anchor = STEP_ANCHORS.get((a.step_after or "").strip(), STEP_ANCHORS["tester"])
+        pos = len(plan)
+        for i, (r, _, _) in enumerate(plan):
+            if STEP_ANCHORS.get(r, 999) > anchor:
+                pos = i
+                break
+        plan.insert(pos, (role, title, desc))
+    return plan
+
+
+def _pipeline_roles(db: Session) -> list:
+    return [r for r, _, _ in pipeline_plan(db)]
+
+
 def _note(task: Task, text: str):
     """把派发/自愈的关键节点写在任务上，页面直接显示 —— 出问题不用靠猜。"""
     stamp = now_bj().strftime("%m-%d %H:%M:%S")
@@ -2857,9 +3063,11 @@ def _note(task: Task, text: str):
 
 
 def _build_subtasks(db: Session, task: Task, agents: dict) -> int:
-    """按 DISPATCH_PLAN 给任务补齐子任务（已存在的标题跳过）。只 flush，提交时机由调用方定。"""
+    """按流水线计划给任务补齐子任务（已存在的标题跳过）。只 flush，提交时机由调用方定。"""
     created = 0
-    for role, sub_title, sub_desc in DISPATCH_PLAN:
+    for role, sub_title, sub_desc in pipeline_plan(db):
+        if role not in agents:
+            continue                      # 自定义岗位被停用时跳过这一步，不报错
         exists = (db.query(SubTask)
                   .filter(SubTask.task_id == task.id, SubTask.title == sub_title).first())
         if exists:
@@ -2880,7 +3088,7 @@ def heal_half_dispatched(db: Session) -> list:
     if not tasks:
         return fixed_ids
     agents = _active_agents(db)
-    missing = [r for r, _, _ in DISPATCH_PLAN if r not in agents]
+    missing = [r for r, _, _ in pipeline_plan(db) if r not in agents]
     for t in tasks:
         if _is_discuss_mode(t):
             continue                     # 讨论任务本来就没有子任务，不算半截
@@ -3026,8 +3234,10 @@ async def _run_pipeline_body(task_id: int):
 
                 try:
                     usage = {}
+                    _extra = ("" if sub_title in AI_STEP_HINT
+                              else ((agent.capability_profile or "") if agent else ""))
                     text = await ai_engine.chat(actual, _ai_prompt_raw(task_title, task_desc, sub_title, prev,
-                                                                         project_ctx, review_ctx),
+                                                                         project_ctx, review_ctx, _extra),
                                                 usage_out=usage)
                     record_usage(db, task_id=task_id, user_id=creator_id, engine=actual, step=sub_title,
                                  usage=usage, cap=FINANCE_MAX_TOKENS if sub_title == "财务审核" else 0)
@@ -3104,9 +3314,10 @@ async def _run_pipeline_body(task_id: int):
 
 
 def _ai_prompt_raw(task_title: str, task_desc: str, sub_title: str, prev: list,
-                   project_ctx: str = "", review_ctx: str = "") -> str:
+                   project_ctx: str = "", review_ctx: str = "", hint_extra: str = "") -> str:
     ctx = "\n\n".join(f"【{t}】\n{(r or '')[:800]}" for t, r in prev) or "（这是第一步）"
-    hint = AI_STEP_HINT.get(sub_title, "完成本步骤。")
+    # v3.37：自定义岗位的步骤没有内置提示词，用该岗位的职责说明当要求
+    hint = hint_extra.strip() or AI_STEP_HINT.get(sub_title, "完成本步骤。")
     head = (project_ctx + "\n\n") if project_ctx else ""
     if review_ctx:
         head += ("【上一轮验收未通过，这一版必须先把下面的问题解决掉，否则还会被打回】\n"
@@ -3325,8 +3536,9 @@ async def _run_discussion_body(task_id: int):
         task_title, task_desc = task.title, task.description
 
         agents = {a.role: a for a in db.query(Agent).filter(Agent.status == "active").all()}
-        roles = [r for r, _, _ in DISPATCH_PLAN if r in agents]
-        missing = [r for r, _, _ in DISPATCH_PLAN if r not in agents]
+        _plan = pipeline_plan(db)
+        roles = [r for r, _, _ in _plan if r in agents]
+        missing = [r for r, _, _ in _plan if r not in agents]
         if missing:
             log_message(db, "讨论中止", f"缺少岗位：{', '.join(missing)}，讨论无法开始。", None, task_id)
             db.commit()
@@ -3428,7 +3640,7 @@ def score_discussion(db: Session, task_id: int) -> tuple:
     notes.append(f"{d_txt}+{s3}")
 
     speakers = {r.speaker for r in rows if r.speaker and r.speaker != "platform"}
-    role_total = max(1, len(DISPATCH_PLAN))
+    role_total = max(1, len(pipeline_plan(db)))
     s4 = min(20, round(len(speakers) / role_total * 20))
     notes.append(f"参与 {len(speakers)}/{role_total} 岗+{s4}")
     return s1 + s2 + s3 + s4, "；".join(notes)
@@ -3995,7 +4207,7 @@ async def dispatch_task(task_id: int, request: Request, bg: BackgroundTasks,
         return JSONResponse({"message": "Task already dispatched", "created": 0})
 
     agents = {a.role: a for a in db.query(Agent).filter(Agent.status == "active").all()}
-    missing = [r for r, _, _ in DISPATCH_PLAN if r not in agents]
+    missing = [r for r, _, _ in pipeline_plan(db) if r not in agents]
     if missing:
         raise HTTPException(status_code=400, detail=f"缺少可用的 AI 员工角色：{', '.join(missing)}")
 
