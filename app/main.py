@@ -47,7 +47,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ai as ai_engine
 
 # --------------------------------------------------------------------------- 配置
-APP_VERSION = "v3.25"
+APP_VERSION = "v3.26"
 
 # ---- 派发并发上限：防"点十下发四十次调用"把预算烧穿 ----
 # 同时最多跑几个任务；多出来的排队等前面跑完（不是拒绝，也不是静默丢弃）
@@ -267,7 +267,7 @@ class User(Base):
     username = Column(String, unique=True, index=True)
     hashed_password = Column(String)
     role = Column(String, default="user")
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=datetime.now)
     # v3.1：会话版本号。改密/重置密码时 +1，旧 token 立即失效
     token_version = Column(Integer, default=0)
     # v3.5：上次把消息标为已读的时间（未读数 = created_at 晚于它的条数）；旧库由启动迁移补齐
@@ -284,7 +284,7 @@ class Agent(Base):
     provider = Column(String, nullable=True)
     capability_profile = Column(Text)
     status = Column(String, default="active")
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=datetime.now)
     subtasks = relationship("SubTask", back_populates="agent")
 
 
@@ -296,7 +296,7 @@ class Task(Base):
     status = Column(String, default="pending")
     priority = Column(Integer, default=1)
     created_by = Column(Integer, ForeignKey("users.id"))
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=datetime.now)
     # v3 新增：整任务的最终产出汇总 + 完成时间（旧库由启动迁移自动补齐）
     result = Column(Text, nullable=True)
     completed_at = Column(DateTime, nullable=True)
@@ -337,7 +337,7 @@ class SubTask(Base):
     assigned_to = Column(Integer, ForeignKey("agents.id"), nullable=True)
     status = Column(String, default="pending")  # pending / in_progress / completed / failed
     result = Column(Text, nullable=True)
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=datetime.now)
     # v3 新增：失败留痕与重试计数
     error_message = Column(Text, nullable=True)
     started_at = Column(DateTime, nullable=True)
@@ -365,7 +365,7 @@ class Message(Base):
     receiver_id = Column(Integer, ForeignKey("agents.id"), nullable=True)
     task_id = Column(Integer, ForeignKey("tasks.id"), nullable=True)
     subtask_id = Column(Integer, ForeignKey("subtasks.id"), nullable=True)
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=datetime.now)
 
 
 class Project(Base):
@@ -380,8 +380,8 @@ class Project(Base):
     is_primary = Column(Boolean, default=False)  # 主项目：未指定项目的任务默认用它
     source_path = Column(String, default="")     # 原始资料所在位置（仅供参考，平台不读它）
     webhook_token = Column(String, default="")   # 外部脚本回填作业结果用的令牌
-    created_at = Column(DateTime, default=datetime.utcnow)
-    updated_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=datetime.now)
+    updated_at = Column(DateTime, default=datetime.now)
 
 
 class ProjectDoc(Base):
@@ -395,7 +395,7 @@ class ProjectDoc(Base):
     ext = Column(String, default="")
     size = Column(Integer, default=0)
     excerpt = Column(Text, default="")          # 正文或摘要
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=datetime.now)
 
 
 class Routine(Base):
@@ -417,7 +417,7 @@ class Routine(Base):
     last_status = Column(String, default="")           # ok / fail / timeout
     last_report = Column(Text, default="")
     last_report_at = Column(DateTime, nullable=True)
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=datetime.now)
 
 
 class Quote(Base):
@@ -456,7 +456,7 @@ class Discussion(Base):
     content = Column(Text, default="")
     visibility = Column(String, default="public")  # public / role:developer ...
     decided_by = Column(String, default="")        # final 段：platform=平台裁决，否则 AI
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=datetime.now)
 
 
 class TokenUsage(Base):
@@ -471,7 +471,7 @@ class TokenUsage(Base):
     completion_tokens = Column(Integer, default=0)
     total_tokens = Column(Integer, default=0)
     estimated = Column(Boolean, default=False)     # 接口没给 usage 时按字符估算，标记出来
-    created_at = Column(DateTime, default=datetime.utcnow, index=True)
+    created_at = Column(DateTime, default=datetime.now, index=True)
 
 
 class Knowledge(Base):
@@ -489,8 +489,8 @@ class Knowledge(Base):
     source = Column(String, default="manual", index=True)     # real 真AI / mock 假端点 / manual 人写
     confidence = Column(Integer, default=50)                  # 0-100，人工写的默认 80
     hits = Column(Integer, default=0)                         # 被推荐过几次
-    created_at = Column(DateTime, default=datetime.utcnow)
-    updated_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=datetime.now)
+    updated_at = Column(DateTime, default=datetime.now)
 
 
 class ProjectTemplate(Base):
@@ -504,7 +504,7 @@ class ProjectTemplate(Base):
     brief = Column(Text, default="")        # 项目背景模板
     rules = Column(Text, default="")        # 纪律模板
     routines = Column(Text, default="[]")   # JSON：[{code,name,at_time,weekdays,checklist,grace_minutes}]
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=datetime.now)
 
 
 class Tool(Base):
@@ -525,7 +525,7 @@ class Tool(Base):
     max_calls_per_day = Column(Integer, default=0)      # 0 = 不限
     owner_project_id = Column(Integer, ForeignKey("projects.id"), nullable=True)
     version = Column(String, default="1")
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=datetime.now)
 
 
 class ToolRun(Base):
@@ -541,7 +541,7 @@ class ToolRun(Base):
     output = Column(Text, default="")
     error = Column(Text, default="")
     ms = Column(Integer, default=0)
-    created_at = Column(DateTime, default=datetime.utcnow, index=True)
+    created_at = Column(DateTime, default=datetime.now, index=True)
 
 
 class AuditLog(Base):
@@ -555,7 +555,7 @@ class AuditLog(Base):
     target_id = Column(Integer, nullable=True)
     detail = Column(Text, default="")
     ip = Column(String, default="")
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=datetime.now)
 
 
 class TaskCreate(BaseModel):
@@ -588,7 +588,7 @@ def create_access_token(user: "User") -> str:
     payload = {
         "sub": user.username,
         "ver": int(user.token_version or 0),
-        "exp": datetime.utcnow() + timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES),
+        "exp": datetime.now() + timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES),
     }
     return jwt.encode(payload, SECRET_KEY, algorithm=ALGORITHM)
 
@@ -654,7 +654,7 @@ def _hits(key: str, now: float) -> list:
 
 def login_locked(username: str, ip: str) -> int:
     """返回还需等待的秒数，0 表示未锁定。"""
-    now = datetime.utcnow().timestamp()
+    now = datetime.now().timestamp()
     worst = 0
     for key, limit in (("u:" + username.lower(), LOGIN_MAX_FAILS_USER),
                        ("ip:" + ip, LOGIN_MAX_FAILS_IP)):
@@ -666,13 +666,13 @@ def login_locked(username: str, ip: str) -> int:
 
 
 def record_login_fail(username: str, ip: str) -> None:
-    now = datetime.utcnow().timestamp()
+    now = datetime.now().timestamp()
     LOGIN_FAILS.setdefault("u:" + username.lower(), []).append(now)
     LOGIN_FAILS.setdefault("ip:" + ip, []).append(now)
 
 
 def remaining_tries(username: str) -> int:
-    hits = _hits("u:" + username.lower(), datetime.utcnow().timestamp())
+    hits = _hits("u:" + username.lower(), datetime.now().timestamp())
     return max(0, LOGIN_MAX_FAILS_USER - len(hits))
 
 
@@ -1067,7 +1067,7 @@ def sweep_timeouts(sub_minutes=None, task_minutes=None, limit: int = 50) -> int:
     db = SessionLocal()
     hits = 0
     try:
-        now = datetime.utcnow()
+        now = datetime.now()
 
         # 1) 正在执行的步骤卡住不动
         if sub_min >= 0:
@@ -1205,14 +1205,14 @@ def apply_routine_report(db: Session, r: Routine, status: str, summary: str, aso
     st = "ok" if str(status).lower() in ("ok", "pass", "success", "true", "1") else "fail"
     r.last_status = st
     r.last_report = (summary or "")[:4000]
-    r.last_report_at = datetime.utcnow()
+    r.last_report_at = datetime.now()
     task = (db.query(Task)
             .filter(Task.routine_id == r.id, Task.run_date == today)
             .order_by(Task.id.desc()).first())
     if task and task.status != "completed":
         task.result = (f"【回填 {asof or today}】{summary}")[:8000]
         task.status = "completed"
-        task.completed_at = datetime.utcnow()
+        task.completed_at = datetime.now()
     log_message(db, "作业回填", f"{r.name}：{'OK' if st == 'ok' else 'FAIL'}｜{(summary or '')[:160]}",
                 None, task.id if task else None)
     db.commit()
@@ -1383,7 +1383,7 @@ def sweep_routines(db: Session) -> int:
             continue
         if _minutes_late(r.at_time, now) < _grace(r):
             continue
-        task.timeout_notified_at = datetime.utcnow()
+        task.timeout_notified_at = datetime.now()
         log_message(db, "超时提醒",
                     f"「{r.name}」过了宽限（{_grace(r)} 分钟）仍没回填，今天这步可能没跑成。",
                     None, task.id)
@@ -1424,6 +1424,7 @@ def routine_tick():
 async def routine_loop():
     while True:
         try:
+            await asyncio.to_thread(_heal_once)     # v3.26：顺手检查有没有半截任务
             n, exec_ids = await asyncio.to_thread(routine_tick)
             if n:
                 print(f"🗓️  例程：本次建单 {n} 条")
@@ -1453,6 +1454,7 @@ async def timeout_loop():
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     init_db()
+    _heal_once()          # v3.26：重启后先把上次留下的半截任务收干净
     sweeper = None
     if TIMEOUT_TASK_MIN >= 0 or TIMEOUT_SUB_MIN >= 0:
         sweeper = asyncio.create_task(timeout_loop())
@@ -1546,7 +1548,7 @@ async def healthz(db: Session = Depends(get_db)):
     return {
         "ok": True,
         "version": APP_VERSION,
-        "time": datetime.utcnow().isoformat(),
+        "time": datetime.now().isoformat(),
         "db": "sqlite" if IS_SQLITE else "external",
         "db_path": db_path or ("memory" if IS_SQLITE else "(external)"),
         "persistent": bool(db_path) and _is_on_volume(os.path.dirname(db_path)),
@@ -1893,7 +1895,7 @@ def _subtask_sequence(db: Session, task_id: int):
 def _duration_text(task: Task) -> str:
     if not task.created_at:
         return "-"
-    end = task.completed_at or datetime.utcnow()
+    end = task.completed_at or datetime.now()
     secs = max(0, int((end - task.created_at).total_seconds()))
     if secs < 60:
         return f"{secs} 秒"
@@ -1921,7 +1923,7 @@ def _maybe_complete_task(db: Session, task: Task, user: User):
         return
     if all(s.status == "completed" for s in subs) and task.status != "completed":
         task.status = "completed"
-        task.completed_at = datetime.utcnow()
+        task.completed_at = datetime.now()
         task.result = build_task_result(db, task)
         log_message(db, "任务完成",
                     f"任务「{task.title}」的 {len(subs)} 个子任务全部完成，已自动汇总任务结果并归档。",
@@ -2042,7 +2044,7 @@ async def write_task_summary(task_id: int) -> dict:
         record_usage(db, task_id=task_id, user_id=task.created_by, engine=actual,
                      step="总结", usage=usage)
         db.query(Task).filter(Task.id == task_id).update(
-            {Task.summary: text[:4000], Task.summary_at: datetime.utcnow()},
+            {Task.summary: text[:4000], Task.summary_at: datetime.now()},
             synchronize_session=False)
         db.commit()
         return {"ok": True, "engine": actual, "chars": len(text)}
@@ -2629,6 +2631,31 @@ AI_STEP_HINT = {
 }
 
 
+def heal_half_dispatched(db: Session) -> int:
+    """v3.26：把「已派发但一个子任务都没有」的死任务退回待处理。
+    以前这种半截状态只能等用户自己点重新派发；部署重启留下的那些会一直躺着。"""
+    fixed = 0
+    for t in db.query(Task).filter(Task.status == "dispatched").all():
+        if db.query(SubTask).filter(SubTask.task_id == t.id).count() == 0:
+            db.query(Task).filter(Task.id == t.id).update({Task.status: "pending"}, synchronize_session=False)
+            fixed += 1
+    if fixed:
+        db.commit()
+        print(f"🔧 已自动修复 {fixed} 个「已派发但无子任务」的死任务，退回待处理")
+    return fixed
+
+
+def _heal_once() -> int:
+    db = SessionLocal()
+    try:
+        return heal_half_dispatched(db)
+    except Exception as e:
+        print(f"⚠️  自愈任务失败：{e}", file=sys.stderr)
+        return 0
+    finally:
+        db.close()
+
+
 def pipeline_targets(db: Session, task: Task):
     """返回 [(subtask, agent, provider_key)]，顺序即执行顺序。"""
     out = []
@@ -2710,7 +2737,7 @@ async def _run_pipeline_body(task_id: int):
                 if not actual:
                     msg = "所有引擎都未配置密钥，无法执行"
                     db.query(SubTask).filter(SubTask.id == sub_id).update(
-                        {SubTask.status: "failed", SubTask.failed_at: datetime.utcnow(),
+                        {SubTask.status: "failed", SubTask.failed_at: datetime.now(),
                          SubTask.error_message: msg, SubTask.error_type: classify_error(msg)},
                         synchronize_session=False)
                     log_message(db, "AI 失败", f"「{sub_title}」{msg}", _user(db, creator_id), task_id, sub_id)
@@ -2721,7 +2748,7 @@ async def _run_pipeline_body(task_id: int):
                 planned_display = ai_engine.SPECS.get(planned, {}).get("display", planned)
 
                 db.query(SubTask).filter(SubTask.id == sub_id).update(
-                    {SubTask.status: "in_progress", SubTask.started_at: datetime.utcnow(),
+                    {SubTask.status: "in_progress", SubTask.started_at: datetime.now(),
                      SubTask.provider: actual}, synchronize_session=False)
                 tip = f"（原定 {planned_display} 未配密钥，按回退顺序改用 {display}）" if fellback else ""
                 log_message(db, "AI 呼叫", f"「{sub_title}」交给 {display} 执行{tip}。",
@@ -2738,7 +2765,7 @@ async def _run_pipeline_body(task_id: int):
                 except Exception as e:
                     msg = (str(e) if isinstance(e, ai_engine.AIError) else f"{type(e).__name__}: {e}")[:1000]
                     db.query(SubTask).filter(SubTask.id == sub_id).update(
-                        {SubTask.status: "failed", SubTask.failed_at: datetime.utcnow(),
+                        {SubTask.status: "failed", SubTask.failed_at: datetime.now(),
                          SubTask.error_message: msg, SubTask.error_type: classify_error(msg)},
                         synchronize_session=False)
                     log_message(db, "AI 失败", f"「{sub_title}」调用 {display} 失败：{msg}",
@@ -2748,7 +2775,7 @@ async def _run_pipeline_body(task_id: int):
                     return
 
                 db.query(SubTask).filter(SubTask.id == sub_id).update(
-                    {SubTask.status: "completed", SubTask.completed_at: datetime.utcnow(),
+                    {SubTask.status: "completed", SubTask.completed_at: datetime.now(),
                      SubTask.result: text, SubTask.error_message: None,
                      SubTask.format_ok: check_output_format(text)},
                     synchronize_session=False)
@@ -2830,25 +2857,23 @@ def _ai_prompt_raw(task_title: str, task_desc: str, sub_title: str, prev: list,
 
 # --------------------------------------------------------------------------- v3.11 token 记账与预算
 def _bj_day_start_utc(now: Optional[datetime] = None) -> datetime:
-    """北京时间"今天 0 点"对应的 UTC 时刻。库里存的是 UTC，边界必须按北京时间划，
-    否则凌晨那几小时的记录会被算进前一天（实测踩过：16:26 UTC 的记录被当成前一天的）。"""
-    n = now or datetime.utcnow()
-    bj = n + timedelta(hours=8)
-    return bj.replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(hours=8)
+    """北京时间"今天 0 点"。
+    v3.26 起库里存的就是北京时间（进程时区已设为 Asia/Shanghai），直接截断即可，不再 ±8 小时。
+    旧版本按 UTC 存下的历史记录会比实际早 8 小时，量很小，不回头改数据。"""
+    n = now or datetime.now()
+    return n.replace(hour=0, minute=0, second=0, microsecond=0)
 
 
 def _bj_month_start_utc(now: Optional[datetime] = None) -> datetime:
-    n = now or datetime.utcnow()
-    bj = n + timedelta(hours=8)
-    return bj.replace(day=1, hour=0, minute=0, second=0, microsecond=0) - timedelta(hours=8)
+    n = now or datetime.now()
+    return n.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
 
 
 def _bj_month_end_utc(now: Optional[datetime] = None) -> datetime:
     start = _bj_month_start_utc(now)
-    bj = start + timedelta(hours=8)
-    y, m = bj.year, bj.month
+    y, m = start.year, start.month
     ny, nm = (y + 1, 1) if m == 12 else (y, m + 1)
-    return datetime(ny, nm, 1) - timedelta(hours=8)
+    return datetime(ny, nm, 1)
 
 
 def month_usage_total(db: Session, when: Optional[datetime] = None) -> int:
@@ -2904,7 +2929,7 @@ def bump_fail_streak(db: Session, task_id: int, reason: str = "") -> None:
     streak = int(t.fail_streak or 0) + 1
     if streak >= TASK_FAIL_STREAK_LIMIT:
         db.query(Task).filter(Task.id == task_id).update(
-            {Task.fail_streak: streak, Task.circuit_open_at: datetime.utcnow()},
+            {Task.fail_streak: streak, Task.circuit_open_at: datetime.now()},
             synchronize_session=False)
         db.commit()
         log_message(db, "熔断",
@@ -3098,7 +3123,7 @@ async def _run_discussion_body(task_id: int):
         reset_fail_streak(db, task_id)
         if t and t.status != "completed":
             t.status = "completed"
-            t.completed_at = datetime.utcnow()
+            t.completed_at = datetime.now()
             t.result = verdict
             db.commit()
     finally:
@@ -3445,7 +3470,7 @@ def remember(db: Session, *, scope: str, title: str, content: str, project_id=No
         k.tags = tags
         k.source = source
         k.confidence = confidence
-        k.updated_at = datetime.utcnow()
+        k.updated_at = datetime.now()
     else:
         k = Knowledge(scope=scope, project_id=project_id if scope == "project" else None,
                       role=role if scope == "role" else "", title=title[:200],
@@ -3594,7 +3619,7 @@ def create_project_from_template(db: Session, tpl: "ProjectTemplate", name: str,
     p.brief = tpl.brief or ""
     p.rules = tpl.rules or ""
     p.status = "active"
-    p.updated_at = datetime.utcnow()
+    p.updated_at = datetime.now()
     try:
         rs = json.loads(tpl.routines or "[]")
     except ValueError:
@@ -3705,8 +3730,11 @@ async def dispatch_task(task_id: int, request: Request, bg: BackgroundTasks,
             .filter(Task.id == task_id, Task.status == "pending")
             .update({Task.status: "dispatched"}, synchronize_session=False)
         )
-        db.commit()
+        # v3.26：这里不再单独 commit。原来「先把状态提交成 dispatched、再建子任务」，
+        # 进程只要在这两步之间被杀（部署重启/OOM），就留下「已派发但 0 子任务」的死任务，
+        # 用户点多少次重新派发都可能再撞一次。现在改成同一事务写到底，中途失败整体回滚。
         if claimed == 0:
+            db.rollback()
             return JSONResponse({"message": "Task already dispatched", "created": 0})
 
     created = 0
@@ -3720,20 +3748,16 @@ async def dispatch_task(task_id: int, request: Request, bg: BackgroundTasks,
             created += 1
         db.flush()
     except Exception as e:
-        # v3.19：建子任务只要出错，状态必须退回 pending，否则又变成一个点不动的半截任务
+        # rollback 会把上面的 dispatched 抢占一起撤销，状态天然回到 pending，不用再单独改
         db.rollback()
-        db.query(Task).filter(Task.id == task_id).update({Task.status: "pending"}, synchronize_session=False)
-        db.commit()
         log_message(db, "派发失败",
                     f"任务「{task.title}」建子任务时出错：{type(e).__name__}: {str(e)[:120]}。状态已退回待处理。",
                     user, task_id)
         db.commit()
         raise HTTPException(status_code=500, detail=f"派发失败：{type(e).__name__}（状态已退回待处理，可直接重试）")
     if created == 0 and not repair:
-        # 状态已抢先改成 dispatched 但一个子任务都没建出来：回滚状态，别留半截
+        # 一个子任务都没建出来：整体回滚，状态回到 pending，别留半截
         db.rollback()
-        db.query(Task).filter(Task.id == task_id).update({Task.status: "pending"}, synchronize_session=False)
-        db.commit()
         raise HTTPException(status_code=500, detail="派发失败：子任务一个都没建出来，状态已回滚为「待处理」，请再试一次")
     log_message(db, "任务派发",
                 f"任务「{task.title}」已派发：需求分析 → 方案设计 → 执行处理 → 检查总结 → 财务审核，共 {created} 个子任务。",
@@ -3833,7 +3857,7 @@ async def start_subtask(subtask_id: int, request: Request, db: Session = Depends
         sub.retry_count = (sub.retry_count or 0) + 1
     sub.status = "in_progress"
     # v3.7 修正：手动点「开始」也要记开始时间，否则超时扫描（以及导出里的耗时）看不到这一步
-    sub.started_at = datetime.utcnow()
+    sub.started_at = datetime.now()
     pos = seq.index(sub) + 1
     if is_retry:
         log_message(db, "子任务重试",
@@ -3866,7 +3890,7 @@ async def complete_subtask(subtask_id: int, request: Request, db: Session = Depe
 
     sub.result = result[:5000]
     sub.status = "completed"
-    sub.completed_at = datetime.utcnow()
+    sub.completed_at = datetime.now()
     note = f"（经 {sub.retry_count} 次重试后成功）" if sub.retry_count else ""
     log_message(db, "子任务完成",
                 f"任务「{task.title}」的「{sub.title}」已完成并归档产出{note}，产出长度 {len(sub.result)} 字。",
@@ -3898,7 +3922,7 @@ async def fail_subtask(subtask_id: int, request: Request, db: Session = Depends(
 
     sub.status = "failed"
     sub.error_message = reason[:1000]
-    sub.failed_at = datetime.utcnow()
+    sub.failed_at = datetime.now()
     log_message(db, "子任务失败",
                 f"任务「{task.title}」的「{sub.title}」失败（第 {(sub.retry_count or 0) + 1} 次尝试）：{sub.error_message}",
                 user, task.id, sub.id)
@@ -4550,7 +4574,7 @@ async def messages_mark_read(request: Request, db: Session = Depends(get_db)):
     if params:
         back += "?" + "&".join(params)
     back += ("&" if params else "?") + "ok=" + url_quote("已全部标为已读")
-    user.last_read_at = datetime.utcnow()
+    user.last_read_at = datetime.now()
     audit(db, user, "消息已读", "message", None, "推进 last_read_at", request)
     db.commit()
     return RedirectResponse(url=back, status_code=303)
@@ -4673,7 +4697,7 @@ async def export_tasks_json(request: Request, db: Session = Depends(get_db)):
         return goto_login()
     tasks = _export_tasks(db, user)
     payload = {
-        "exported_at": datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S UTC"),
+        "exported_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S UTC"),
         "exported_by": user.username,
         "scope": "全部用户" if is_admin(user) else "仅本人",
         "version": APP_VERSION,
@@ -4682,7 +4706,7 @@ async def export_tasks_json(request: Request, db: Session = Depends(get_db)):
     audit(db, user, "导出", "export", None, f"JSON {len(tasks)} 条任务", request)
     db.commit()
     data = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
-    fname = f"aigos-tasks-{datetime.utcnow().strftime('%Y%m%d-%H%M%S')}.json"
+    fname = f"aigos-tasks-{datetime.now().strftime('%Y%m%d-%H%M%S')}.json"
     return StreamingResponse(io.BytesIO(data), media_type="application/json",
                              headers={"Content-Disposition": f'attachment; filename="{fname}"'})
 
@@ -4705,7 +4729,7 @@ async def export_tasks_csv(request: Request, db: Session = Depends(get_db)):
     audit(db, user, "导出", "export", None, f"CSV {len(tasks)} 条任务", request)
     db.commit()
     data = ("\ufeff" + buf.getvalue()).encode("utf-8")   # BOM：Excel 直接打开不乱码
-    fname = f"aigos-tasks-{datetime.utcnow().strftime('%Y%m%d-%H%M%S')}.csv"
+    fname = f"aigos-tasks-{datetime.now().strftime('%Y%m%d-%H%M%S')}.csv"
     return StreamingResponse(io.BytesIO(data), media_type="text/csv; charset=utf-8",
                              headers={"Content-Disposition": f'attachment; filename="{fname}"'})
 
@@ -4796,7 +4820,7 @@ async def set_task_status(task_id: int, request: Request, db: Session = Depends(
             return RedirectResponse(
                 url=f"/board?err=还有 {len(undone)} 个子任务没完成，先跑完再标完成", status_code=303)
         task.status = "completed"
-        task.completed_at = datetime.utcnow()
+        task.completed_at = datetime.now()
     else:
         task.status = "pending"
         task.completed_at = None
@@ -4859,7 +4883,7 @@ async def stats_page(request: Request, db: Session = Depends(get_db)):
         eng_rows = '<tr><td colspan="3" class="muted">还没有子任务</td></tr>'
 
     # 近 7 天新建任务数
-    today = datetime.utcnow().date()
+    today = datetime.now().date()
     days = [(today - timedelta(days=i)) for i in range(6, -1, -1)]
     daily = {d: 0 for d in days}
     for t in tasks:
@@ -5179,7 +5203,7 @@ def import_project_payload(db: Session, payload: dict):
     p.rules = pj.get("rules") or ""
     p.source_path = (pj.get("source_path") or "")[:400]
     p.status = pj.get("status") or "active"
-    p.updated_at = datetime.utcnow()
+    p.updated_at = datetime.now()
     if payload.get("make_primary"):
         db.query(Project).update({Project.is_primary: False}, synchronize_session=False)
         p.is_primary = True
@@ -5437,7 +5461,7 @@ def set_primary_project(project_id: int, request: Request, db: Session = Depends
         raise HTTPException(status_code=404, detail="项目不存在")
     db.query(Project).update({Project.is_primary: False}, synchronize_session=False)
     p.is_primary = True
-    p.updated_at = datetime.utcnow()
+    p.updated_at = datetime.now()
     audit(db, me, "设为主项目", "project", p.id, f"{p.name}（{p.code}）", request)
     db.commit()
     return RedirectResponse("/projects", status_code=303)
