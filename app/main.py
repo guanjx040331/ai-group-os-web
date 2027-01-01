@@ -48,7 +48,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ai as ai_engine
 
 # --------------------------------------------------------------------------- 配置
-APP_VERSION = "v3.34"
+APP_VERSION = "v3.35"
 
 # ---- 派发并发上限：防"点十下发四十次调用"把预算烧穿 ----
 # 同时最多跑几个任务；多出来的排队等前面跑完（不是拒绝，也不是静默丢弃）
@@ -2487,7 +2487,13 @@ async def task_detail(request: Request, task_id: int, db: Session = Depends(get_
         _fmt = ('<p class="muted" style="margin-top:6px">⚠ 格式偏简：没编号也没小标题，'
                 '拿去用之前可能要自己理一遍。</p>'
                 if (s.status == "completed" and s.format_ok == 0) else "")
-        result_html = (f'<div class="result">{esc(s.result)}</div>{_fmt}' if s.result else "")
+        # v3.35：长产出加「复制这段」按钮。手机上长按选取 + 每 8 秒刷新，选中内容一半就没了
+        _sid = f"copy-sub-{s.id}"
+        result_html = ("" if not s.result else
+                       f'<div class="result" id="{_sid}">{esc(s.result)}</div>'
+                       f'<div style="margin-top:8px">'
+                       f'<button class="btn btn-ghost btn-sm" data-copy="{_sid}">📋 复制这段</button>'
+                       f'</div>{_fmt}')
 
         if s.status != "completed":
             seen_unfinished = True
@@ -2593,7 +2599,8 @@ async def task_detail(request: Request, task_id: int, db: Session = Depends(get_
         <div class="card" style="border-left:4px solid #c0392b">
           <h3>⛔ 返工 {MAX_REVIEW_ROUNDS} 轮仍未通过验收</h3>
           <p class="muted">六步都跑完了，但检查总结最后仍判不通过 —— 这不是"已经好了"，方案还得改。问题清单在下面。</p>
-          <div class="result" style="border-left:3px solid #c0392b">{esc(task.review_feedback or '')}</div>
+          <div id="copy-review" class="result" style="border-left:3px solid #c0392b">{esc(task.review_feedback or '')}</div>
+          <div style="margin-top:8px"><button class="btn btn-ghost btn-sm" data-copy="copy-review">📋 复制问题清单</button></div>
         </div>
         """
     if task.review_round:
@@ -2601,7 +2608,8 @@ async def task_detail(request: Request, task_id: int, db: Session = Depends(get_
         <div class="card" style="border-left:4px solid #e67e22">
           <h3>🔁 已自动返工 {task.review_round} 轮</h3>
           <p class="muted">检查总结判了不通过，平台把问题清单写回方案、重跑后面几步。最多返工 {MAX_REVIEW_ROUNDS} 轮，再不过就停下等人。</p>
-          <div class="result" style="border-left:3px solid #e67e22">{esc(task.review_feedback or '')}</div>
+          <div id="copy-review-round" class="result" style="border-left:3px solid #e67e22">{esc(task.review_feedback or '')}</div>
+          <div style="margin-top:8px"><button class="btn btn-ghost btn-sm" data-copy="copy-review-round">📋 复制问题清单</button></div>
         </div>
         """
 
@@ -2611,8 +2619,9 @@ async def task_detail(request: Request, task_id: int, db: Session = Depends(get_
         summary_html = f"""
         <div class="card" style="border-left:4px solid #2980b9">
           <h3>📝 一页纸总结{f'（{sstamp} 生成）' if sstamp else ''}</h3>
-          <div class="doc-text" style="white-space:pre-wrap;line-height:1.9">{_rich(task.summary)}</div>
+          <div id="copy-summary" class="doc-text" style="white-space:pre-wrap;line-height:1.9">{_rich(task.summary)}</div>
           <div style="margin-top:12px">
+            <button class="btn btn-ghost btn-sm" data-copy="copy-summary">📋 复制总结</button>
             <button class="btn btn-ghost btn-sm" onclick="genSummary()">🔄 重新生成</button>
           </div>
         </div>
@@ -2639,9 +2648,10 @@ async def task_detail(request: Request, task_id: int, db: Session = Depends(get_
         <div class="card" style="border-left:4px solid #27ae60">
           <h3>📦 任务最终产出（{stamp} 汇总）</h3>
           <div style="margin-bottom:10px">
+            <button class="btn btn-ghost btn-sm" data-copy="copy-result">📋 复制整段产出</button>
             <button class="btn btn-ghost btn-sm" onclick="openShare()">🔗 只读链接（整段复制 / 发给别人）</button>
           </div>
-          <div class="result doc-text" style="border:1px dashed #b7ddc7">{esc(task.result)}</div>
+          <div id="copy-result" class="result doc-text" style="border:1px dashed #b7ddc7">{esc(task.result)}</div>
         </div>
         """
 
@@ -2694,10 +2704,15 @@ async def task_detail(request: Request, task_id: int, db: Session = Depends(get_
   window.addEventListener('scroll', function(){
     sessionStorage.setItem(KEY, String(window.scrollY));
   }, {passive:true});
+  window.__copyHoldUntil = 0;
   function tick(){
     if(document.visibilityState!=='visible'){setTimeout(tick, 4000); return;}
     var el=document.activeElement;
     if(el && (el.tagName==='INPUT'||el.tagName==='TEXTAREA')){setTimeout(tick, 4000); return;}
+    // v3.35：正在选字/复制时不许刷新，否则选区被刷掉，刚选好的一半就没了
+    var sel=window.getSelection();
+    if(sel && String(sel).length>0){setTimeout(tick, 4000); return;}
+    if(Date.now() < (window.__copyHoldUntil||0)){setTimeout(tick, 4000); return;}
     location.reload();
   }
   setTimeout(tick, 8000);
@@ -2739,6 +2754,33 @@ async def task_detail(request: Request, task_id: int, db: Session = Depends(get_
       if (r.ok && d.url) {{ location.href = d.url; }}
       else {{ alert('❌ ' + (d.detail || r.status)); }}
     }}
+    async function copyEl(btn) {{
+      // v3.35：长产出不再靠长按手选 —— 手机上一边选一边被 8 秒刷新清掉，复制不完
+      const id = btn.getAttribute('data-copy');
+      const el = document.getElementById(id);
+      if (!el) return;
+      const txt = el.innerText || el.textContent || '';
+      if (!txt.trim()) {{ alert('这块还没有内容可复制'); return; }}
+      let ok = false;
+      try {{ await navigator.clipboard.writeText(txt); ok = true; }} catch (e) {{ ok = false; }}
+      if (!ok) {{
+        const ta = document.createElement('textarea');
+        ta.value = txt;
+        ta.style.position = 'fixed'; ta.style.top = '-1000px';
+        document.body.appendChild(ta); ta.focus(); ta.select();
+        try {{ ok = document.execCommand('copy'); }} catch (e) {{ ok = false; }}
+        document.body.removeChild(ta);
+        if (!ok) {{ alert('复制没成功：长按选中文字后手动复制'); return; }}
+      }}
+      window.__copyHoldUntil = Date.now() + 15000;
+      if (btn.__oldText === undefined) btn.__oldText = btn.textContent;
+      btn.textContent = '✅ 已复制';
+      setTimeout(function () {{ btn.textContent = btn.__oldText; }}, 1800);
+    }}
+    document.addEventListener('click', function (e) {{
+      const b = e.target.closest ? e.target.closest('[data-copy]') : null;
+      if (b) {{ e.preventDefault(); copyEl(b); }}
+    }});
     async function act(url) {{
       const btn = event.target;
       if (btn && btn.disabled) return;
