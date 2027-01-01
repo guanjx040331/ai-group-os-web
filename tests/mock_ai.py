@@ -19,7 +19,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 LOCK = threading.Lock()
-STATE = {"active": 0, "max_seen": 0, "calls": 0, "samples": []}
+STATE = {"active": 0, "max_seen": 0, "calls": 0, "samples": [], "reject_left": 0}
 DELAY = 0.6
 
 
@@ -36,6 +36,23 @@ class H(BaseHTTPRequestHandler):
         self.send_error(404)
 
     def do_POST(self):
+        # v3.25：允许测试里让「检查总结」先判几次不通过，用来验评审回环
+        if self.path.startswith("/mode"):
+            n = int(self.headers.get("content-length") or 0)
+            raw = self.rfile.read(n).decode("utf-8", "ignore")
+            try:
+                body = json.loads(raw or "{}")
+            except ValueError:
+                body = {}
+            with LOCK:
+                STATE["reject_left"] = int(body.get("reject", 0))
+            data = json.dumps({"ok": True, "reject_left": STATE["reject_left"]}).encode()
+            self.send_response(200)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
         with LOCK:
             STATE["active"] += 1
             STATE["calls"] += 1
@@ -75,6 +92,16 @@ class H(BaseHTTPRequestHandler):
                 f"结论：这一步按 {stage_v} 的要求作答。\n"
                 f"边界：本条是假端点产出，仅用于验证讨论落库与定稿，不代表真实结论。\n"
                 f"交给谁：下游按平台规则取用。收到提示词 {len(prompt)} 字。"
+            )
+        elif "检查总结" in title and STATE.get("reject_left", 0) > 0:
+            with LOCK:
+                STATE["reject_left"] -= 1
+            content = (
+                "1. 检查项\n- 对照第一步的验收标准逐条核对。\n"
+                "2. 发现的问题\n- 分母口径未闭环：91 池怎么取、怎么与交集筛没写\n"
+                "- 信号生成算法缺失：只有筛选条件，没有触发条件\n"
+                "3. 修复建议\n- 把上面两条补成可以直接照着写的步骤，别停在概念\n"
+                "4. 验收结论：不通过"
             )
         else:
             content = (

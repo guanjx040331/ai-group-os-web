@@ -47,7 +47,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ai as ai_engine
 
 # --------------------------------------------------------------------------- 配置
-APP_VERSION = "v3.24"
+APP_VERSION = "v3.25"
 
 # ---- 派发并发上限：防"点十下发四十次调用"把预算烧穿 ----
 # 同时最多跑几个任务；多出来的排队等前面跑完（不是拒绝，也不是静默丢弃）
@@ -110,6 +110,8 @@ MONTHLY_TOKEN_BUDGET = max(0, _env_int("MONTHLY_TOKEN_BUDGET", 0))
 FINANCE_MAX_TOKENS = max(200, _env_int("FINANCE_MAX_TOKENS", 4000))
 # 讨论协议：最多几轮"理解→争议→共识"，超过由平台主持人直接定稿
 MAX_DISCUSS_ROUNDS = max(1, _env_int("MAX_DISCUSS_ROUNDS", 2))
+# v3.25（Phase 4）：检查总结判不通过时最多自动打回几次。超过就把问题清单摆给用户，不再烧 token
+MAX_REVIEW_ROUNDS = max(0, _env_int("MAX_REVIEW_ROUNDS", 2))
 # 熔断：同一任务连续失败几次就停下等人（不烧钱硬跑）
 TASK_FAIL_STREAK_LIMIT = max(1, _env_int("TASK_FAIL_STREAK_LIMIT", 3))
 
@@ -304,6 +306,11 @@ class Task(Base):
     # v3.24（P0-1）：讨论质量评分（0-100）与分项说明，纯规则算，不花 token
     disc_score = Column(Integer, nullable=True)
     disc_notes = Column(Text, nullable=True)
+    # v3.25（Phase 4）：评审回环 —— 检查总结判不通过就自动打回重做
+    review_round = Column(Integer, default=0)
+    review_feedback = Column(Text, nullable=True)
+    # v3.25：返工到上限仍判不通过 —— 任务跑完了，但方案没达标，页面要明说，别让"已完成"误导
+    review_failed = Column(Integer, default=0)
     # v3.7：超时提醒时间戳，避免同一个任务被反复提醒
     timeout_notified_at = Column(DateTime, nullable=True)
     # v3.8：任务归属项目（旧库由启动迁移补齐；为空时按主项目处理）
@@ -918,7 +925,9 @@ REQUIRED_COLUMNS = {
               ("mode", "TEXT DEFAULT 'pipeline'"), ("fail_streak", "INTEGER DEFAULT 0"),
               ("circuit_open_at", "DATETIME"), ("share_token", "TEXT"),
               ("summary", "TEXT"), ("summary_at", "DATETIME"),
-              ("disc_score", "INTEGER"), ("disc_notes", "TEXT")],
+              ("disc_score", "INTEGER"), ("disc_notes", "TEXT"),
+              ("review_round", "INTEGER DEFAULT 0"), ("review_feedback", "TEXT"),
+              ("review_failed", "INTEGER DEFAULT 0")],
     "subtasks": [
         ("error_message", "TEXT"),
         ("started_at", "DATETIME"),
@@ -1937,6 +1946,44 @@ def classify_error(msg: str) -> str:
     return "模型错误"
 
 
+REVIEW_FAIL_WORDS = ("不通过", "未通过", "不合格", "未达标")
+REVIEW_ISSUE_KEYS = ("发现的问题", "修复建议", "问题清单")
+
+
+def _extract_issues(text: str) -> str:
+    """把「发现的问题」「修复建议」小节抽出来，作为打回时写进提示词的修改要求。"""
+    t = text or ""
+    picked = []
+    for key in REVIEW_ISSUE_KEYS:
+        i = t.find(key)
+        if i >= 0:
+            picked.append(t[i:i + 600])
+    return ("\n\n".join(picked) or t[:600]).strip()
+
+
+def judge_review(text: str) -> tuple:
+    """从「检查总结」的产出里读验收结论。
+    保守原则：只有验收结论里明确写了不通过才打回，其余一律放行 ——
+    宁可少返工一次，也不要因为读不懂格式就白烧一轮 token。"""
+    t = text or ""
+    seg = t
+    for key in ("验收结论", "结论"):
+        i = t.find(key)
+        if i >= 0:
+            seg = t[i:i + 400]
+            break
+    if any(w in seg for w in REVIEW_FAIL_WORDS):
+        return False, _extract_issues(t)
+    return True, ""
+
+
+def _review_target(issues: str) -> str:
+    """往回打给谁：问题在"怎么写"就回方案设计，问题在"没做/没代码"就回执行处理。"""
+    if any(w in (issues or "") for w in ("代码", "实现", "未实现", "函数", "片段", "跑不通")):
+        return "执行处理"
+    return "方案设计"
+
+
 def check_output_format(text: str) -> int:
     """产出格式是否合格：够长且带编号/小标题就算合格。只标注不拦截，
     免得为了格式把已经跑出来的内容判死。"""
@@ -1968,7 +2015,7 @@ def _summary_prompt(task: Task, subs) -> str:
         "请给委托人写一页纸总结，400 字以内，中文，严格按四段：\n"
         "1）一句话结论\n"
         "2）关键发现 3~5 条（有数字就写数字）\n"
-        "3）能直接用的东西（清单；没有就写「无」）\n"
+        "3）能直接用的东西：直接列条目，没有就只写「无」两个字，别写「清单」这个标签\n"
         "4）缺口或风险（清单）\n"
         "不要复述过程，不要客套，不要评价写得怎么样。"
     )
@@ -2393,6 +2440,24 @@ async def task_detail(request: Request, task_id: int, db: Session = Depends(get_
             '<button class="btn btn-ghost btn-sm" onclick="resetTask()">↺ 重置派发（清空子任务）</button>'
         )
 
+    review_html = ""
+    if task.review_failed:
+        review_html += f"""
+        <div class="card" style="border-left:4px solid #c0392b">
+          <h3>⛔ 返工 {MAX_REVIEW_ROUNDS} 轮仍未通过验收</h3>
+          <p class="muted">五步都跑完了，但检查总结最后仍判不通过 —— 这不是"已经好了"，方案还得改。问题清单在下面。</p>
+          <div class="result" style="background:#fdecea;border-color:#f0a8a2;color:#a3281c;white-space:pre-wrap">{esc(task.review_feedback or '')}</div>
+        </div>
+        """
+    if task.review_round:
+        review_html = f"""
+        <div class="card" style="border-left:4px solid #e67e22">
+          <h3>🔁 已自动返工 {task.review_round} 轮</h3>
+          <p class="muted">检查总结判了不通过，平台把问题清单写回方案、重跑后面几步。最多返工 {MAX_REVIEW_ROUNDS} 轮，再不过就停下等人。</p>
+          <div class="result" style="background:#fffaf3;border-color:#f0d3a8;white-space:pre-wrap">{esc(task.review_feedback or '')}</div>
+        </div>
+        """
+
     summary_html = ""
     if task.summary:
         sstamp = task.summary_at.strftime("%m-%d %H:%M") if task.summary_at else ""
@@ -2499,6 +2564,7 @@ async def task_detail(request: Request, task_id: int, db: Session = Depends(get_
         <button class="btn btn-red btn-sm" onclick="delTask()">🗑️ 删除任务</button>
       </div>
     </div>
+    {review_html}
     {summary_html}
     {task_result_html}
     <h3 style="margin:20px 0 14px;color:#2c3e50">子任务</h3>
@@ -2624,69 +2690,114 @@ async def _run_pipeline_body(task_id: int):
             return
         creator_id, task_title, task_desc = task.created_by, task.title, task.description
         project_ctx = _project_context(db, task)      # v3.8：把所属项目（默认主项目）的背景注入每一步提示
-        order = [(x.id, x.title) for x in _subtask_sequence(db, task_id)]
-        prev = []
-        for sub_id, sub_title in order:
-            cur = db.query(SubTask).filter(SubTask.id == sub_id).first()
-            if cur is None:                       # 已被重置/删除
-                return
-            if cur.status == "completed":
-                prev.append((sub_title, cur.result or ""))
-                continue
-            agent = db.query(Agent).filter(Agent.id == cur.assigned_to).first() if cur.assigned_to else None
-            planned = (agent.provider if agent and agent.provider else None) or "deepseek"
-            actual, fellback = ai_engine.pick(planned)
-            if not actual:
-                msg = "所有引擎都未配置密钥，无法执行"
-                db.query(SubTask).filter(SubTask.id == sub_id).update(
-                    {SubTask.status: "failed", SubTask.failed_at: datetime.utcnow(),
-                     SubTask.error_message: msg, SubTask.error_type: classify_error(msg)},
-                    synchronize_session=False)
-                log_message(db, "AI 失败", f"「{sub_title}」{msg}", _user(db, creator_id), task_id, sub_id)
-                db.commit()
-                bump_fail_streak(db, task_id, msg)
-                return
-            display = ai_engine.SPECS.get(actual, {}).get("display", actual)
-            planned_display = ai_engine.SPECS.get(planned, {}).get("display", planned)
+        review_round = 0
+        while True:
+            _t0 = db.query(Task).filter(Task.id == task_id).first()
+            review_ctx = (_t0.review_feedback or "") if (_t0 and _t0.review_round) else ""
+            order = [(x.id, x.title) for x in _subtask_sequence(db, task_id)]
+            prev = []
+            _redo_to, _redo_issues, _unpassed = None, "", ""
+            for sub_id, sub_title in order:
+                cur = db.query(SubTask).filter(SubTask.id == sub_id).first()
+                if cur is None:                       # 已被重置/删除
+                    return
+                if cur.status == "completed":
+                    prev.append((sub_title, cur.result or ""))
+                    continue
+                agent = db.query(Agent).filter(Agent.id == cur.assigned_to).first() if cur.assigned_to else None
+                planned = (agent.provider if agent and agent.provider else None) or "deepseek"
+                actual, fellback = ai_engine.pick(planned)
+                if not actual:
+                    msg = "所有引擎都未配置密钥，无法执行"
+                    db.query(SubTask).filter(SubTask.id == sub_id).update(
+                        {SubTask.status: "failed", SubTask.failed_at: datetime.utcnow(),
+                         SubTask.error_message: msg, SubTask.error_type: classify_error(msg)},
+                        synchronize_session=False)
+                    log_message(db, "AI 失败", f"「{sub_title}」{msg}", _user(db, creator_id), task_id, sub_id)
+                    db.commit()
+                    bump_fail_streak(db, task_id, msg)
+                    return
+                display = ai_engine.SPECS.get(actual, {}).get("display", actual)
+                planned_display = ai_engine.SPECS.get(planned, {}).get("display", planned)
 
-            db.query(SubTask).filter(SubTask.id == sub_id).update(
-                {SubTask.status: "in_progress", SubTask.started_at: datetime.utcnow(),
-                 SubTask.provider: actual}, synchronize_session=False)
-            tip = f"（原定 {planned_display} 未配密钥，按回退顺序改用 {display}）" if fellback else ""
-            log_message(db, "AI 呼叫", f"「{sub_title}」交给 {display} 执行{tip}。",
-                        _user(db, creator_id), task_id, sub_id)
-            db.commit()
-
-            try:
-                usage = {}
-                text = await ai_engine.chat(actual, _ai_prompt_raw(task_title, task_desc, sub_title, prev, project_ctx),
-                                            usage_out=usage)
-                record_usage(db, task_id=task_id, user_id=creator_id, engine=actual, step=sub_title,
-                             usage=usage, cap=FINANCE_MAX_TOKENS if sub_title == "财务审核" else 0)
-            except Exception as e:
-                msg = (str(e) if isinstance(e, ai_engine.AIError) else f"{type(e).__name__}: {e}")[:1000]
                 db.query(SubTask).filter(SubTask.id == sub_id).update(
-                    {SubTask.status: "failed", SubTask.failed_at: datetime.utcnow(),
-                     SubTask.error_message: msg, SubTask.error_type: classify_error(msg)},
-                    synchronize_session=False)
-                log_message(db, "AI 失败", f"「{sub_title}」调用 {display} 失败：{msg}",
+                    {SubTask.status: "in_progress", SubTask.started_at: datetime.utcnow(),
+                     SubTask.provider: actual}, synchronize_session=False)
+                tip = f"（原定 {planned_display} 未配密钥，按回退顺序改用 {display}）" if fellback else ""
+                log_message(db, "AI 呼叫", f"「{sub_title}」交给 {display} 执行{tip}。",
                             _user(db, creator_id), task_id, sub_id)
                 db.commit()
-                bump_fail_streak(db, task_id, f"「{sub_title}」{msg}")
-                return
 
-            db.query(SubTask).filter(SubTask.id == sub_id).update(
-                {SubTask.status: "completed", SubTask.completed_at: datetime.utcnow(),
-                 SubTask.result: text, SubTask.error_message: None,
-                 SubTask.format_ok: check_output_format(text)},
-                synchronize_session=False)
-            log_message(db, "AI 产出", f"「{sub_title}」由 {display} 完成，产出 {len(text)} 字。{tip}",
-                        _user(db, creator_id), task_id, sub_id)
+                try:
+                    usage = {}
+                    text = await ai_engine.chat(actual, _ai_prompt_raw(task_title, task_desc, sub_title, prev,
+                                                                         project_ctx, review_ctx),
+                                                usage_out=usage)
+                    record_usage(db, task_id=task_id, user_id=creator_id, engine=actual, step=sub_title,
+                                 usage=usage, cap=FINANCE_MAX_TOKENS if sub_title == "财务审核" else 0)
+                except Exception as e:
+                    msg = (str(e) if isinstance(e, ai_engine.AIError) else f"{type(e).__name__}: {e}")[:1000]
+                    db.query(SubTask).filter(SubTask.id == sub_id).update(
+                        {SubTask.status: "failed", SubTask.failed_at: datetime.utcnow(),
+                         SubTask.error_message: msg, SubTask.error_type: classify_error(msg)},
+                        synchronize_session=False)
+                    log_message(db, "AI 失败", f"「{sub_title}」调用 {display} 失败：{msg}",
+                                _user(db, creator_id), task_id, sub_id)
+                    db.commit()
+                    bump_fail_streak(db, task_id, f"「{sub_title}」{msg}")
+                    return
+
+                db.query(SubTask).filter(SubTask.id == sub_id).update(
+                    {SubTask.status: "completed", SubTask.completed_at: datetime.utcnow(),
+                     SubTask.result: text, SubTask.error_message: None,
+                     SubTask.format_ok: check_output_format(text)},
+                    synchronize_session=False)
+                log_message(db, "AI 产出", f"「{sub_title}」由 {display} 完成，产出 {len(text)} 字。{tip}",
+                            _user(db, creator_id), task_id, sub_id)
+                db.commit()
+                prev.append((sub_title, text))
+                if sub_title == "检查总结":
+                    _ok, _issues = judge_review(text)
+                    if not _ok:
+                        if review_round < MAX_REVIEW_ROUNDS:
+                            _redo_to, _redo_issues = _review_target(_issues), _issues
+                            break
+                        else:
+                            _unpassed = _issues      # 返工额度用完还不过，记下来挂红条
+
+            if not _redo_to:
+                break
+            # 判不通过：把「目标步 → 检查总结」全段置回 pending 重跑。
+            # 旧产出清空，但驳回原因留在 review_feedback 里，下一次提示词会带上去。
+            review_round += 1
+            _seq = _subtask_sequence(db, task_id)
+            _idx = next((i for i, x in enumerate(_seq) if x.title == _redo_to), None)
+            if _idx is None:
+                break
+            for _x in _seq[_idx:]:
+                db.query(SubTask).filter(SubTask.id == _x.id).update(
+                    {SubTask.status: "pending", SubTask.result: None, SubTask.error_message: None,
+                     SubTask.error_type: None, SubTask.format_ok: None,
+                     SubTask.started_at: None, SubTask.completed_at: None, SubTask.failed_at: None},
+                    synchronize_session=False)
+            _t1 = db.query(Task).filter(Task.id == task_id).first()
+            if _t1:
+                _t1.review_round = review_round
+                _t1.review_feedback = f"第 {review_round} 轮打回（回到「{_redo_to}」）：{_redo_issues[:1500]}"
+            log_message(db, "评审打回",
+                        f"第 {review_round} 轮：检查总结判不通过，打回「{_redo_to}」重跑。问题清单已写进下一步提示词。",
+                        _user(db, creator_id), task_id)
             db.commit()
-            prev.append((sub_title, text))
 
         task = db.query(Task).filter(Task.id == task_id).first()
         if task:
+            if _unpassed:
+                task.review_failed = 1
+                task.review_feedback = f"{task.review_feedback or ''}\n\n返工 {MAX_REVIEW_ROUNDS} 轮仍未通过：{_unpassed[:1200]}".strip()
+                log_message(db, "评审未通过",
+                            f"返工 {MAX_REVIEW_ROUNDS} 轮后检查总结仍判不通过，问题清单已挂到任务页，等人定夺。",
+                            _user(db, creator_id), task_id)
+                db.commit()
             _maybe_complete_task(db, task, _user(db, creator_id))
             reset_fail_streak(db, task_id)
             if task.status == "completed" and not task.summary:
@@ -2698,10 +2809,14 @@ async def _run_pipeline_body(task_id: int):
         db.close()
 
 
-def _ai_prompt_raw(task_title: str, task_desc: str, sub_title: str, prev: list, project_ctx: str = "") -> str:
+def _ai_prompt_raw(task_title: str, task_desc: str, sub_title: str, prev: list,
+                   project_ctx: str = "", review_ctx: str = "") -> str:
     ctx = "\n\n".join(f"【{t}】\n{(r or '')[:800]}" for t, r in prev) or "（这是第一步）"
     hint = AI_STEP_HINT.get(sub_title, "完成本步骤。")
     head = (project_ctx + "\n\n") if project_ctx else ""
+    if review_ctx:
+        head += ("【上一轮验收未通过，这一版必须先把下面的问题解决掉，否则还会被打回】\n"
+                 f"{review_ctx[:2000]}\n\n")
     return (
         head +
         f"任务标题：{task_title}\n"
