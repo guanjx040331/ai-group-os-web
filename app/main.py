@@ -48,7 +48,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ai as ai_engine
 
 # --------------------------------------------------------------------------- 配置
-APP_VERSION = "v3.30"
+APP_VERSION = "v3.31"
 
 # ---- 派发并发上限：防"点十下发四十次调用"把预算烧穿 ----
 # 同时最多跑几个任务；多出来的排队等前面跑完（不是拒绝，也不是静默丢弃）
@@ -311,6 +311,8 @@ class Task(Base):
     summary_error = Column(Text, nullable=True)
     # v3.30：派发与自愈的关键节点（谁、什么时候、建了几个、失败在哪一步），页面直接显示
     dispatch_note = Column(Text, nullable=True)
+    # v3.31：总结失败过几次。限流（429）多半是暂时的，允许后台再试，最多 3 次
+    summary_tries = Column(Integer, default=0)
     # v3.24（P0-1）：讨论质量评分（0-100）与分项说明，纯规则算，不花 token
     disc_score = Column(Integer, nullable=True)
     disc_notes = Column(Text, nullable=True)
@@ -939,7 +941,7 @@ REQUIRED_COLUMNS = {
               ("mode", "TEXT DEFAULT 'pipeline'"), ("fail_streak", "INTEGER DEFAULT 0"),
               ("circuit_open_at", "DATETIME"), ("share_token", "TEXT"),
               ("summary", "TEXT"), ("summary_at", "DATETIME"), ("summary_error", "TEXT"),
-              ("dispatch_note", "TEXT"),
+              ("dispatch_note", "TEXT"), ("summary_tries", "INTEGER"),
               ("disc_score", "INTEGER"), ("disc_notes", "TEXT"),
               ("review_round", "INTEGER DEFAULT 0"), ("review_feedback", "TEXT"),
               ("review_failed", "INTEGER DEFAULT 0")],
@@ -1456,17 +1458,20 @@ async def routine_loop():
 
 
 SUMMARY_BACKFILL_ENABLED = (os.getenv("SUMMARY_BACKFILL") or "1").strip() == "1"
+SUMMARY_MAX_TRIES = int(os.getenv("SUMMARY_MAX_TRIES") or "3")   # 总结失败最多自动再试几次（限流多为暂时的）
 
 
 async def _backfill_one_summary():
-    """找一条「已完成但没有任何总结、也没记录过失败」的任务，补写一页纸。
+    """找一条「已完成但还没有总结」的任务补写，最多试 SUMMARY_MAX_TRIES 次。
+    v3.31：以前失败一次就打死不再试，可 GLM 免费档高峰期会 429（访问量过大），
+    那多半过几分钟就好 —— 现在失败记次数，后台还会再试；次数用完就停，留痕等人处理。
     一次只补一条：这类任务可能有十几条，一口气补完会烧掉一堆 token。"""
     db = SessionLocal()
     try:
         row = (db.query(Task.id)
                .filter(Task.status == "completed")
                .filter((Task.summary.is_(None)) | (Task.summary == ""))
-               .filter((Task.summary_error.is_(None)) | (Task.summary_error == ""))
+               .filter(func.coalesce(Task.summary_tries, 0) < SUMMARY_MAX_TRIES)
                .order_by(Task.completed_at.asc()).first())
         tid = row[0] if row else None
     finally:
@@ -2106,6 +2111,23 @@ async def _maybe_write_summary(task_id: int) -> dict:
 async def write_task_summary(task_id: int) -> dict:
     """生成并保存总结。任何异常只返错，不抛给调用方。"""
     db = SessionLocal()
+
+    def _fail(msg: str) -> dict:
+        """失败统一走这里：原因落库 + 次数 +1。以前只有异常才留痕，
+        像「没产出」「没密钥」这种提前返回不留痕，后台补齐会每 60 秒白跑一次。"""
+        try:
+            db.rollback()
+            db.query(Task).filter(Task.id == task_id).update(
+                {Task.summary_error: msg[:500],
+                 Task.summary_tries: func.coalesce(Task.summary_tries, 0) + 1},
+                synchronize_session=False)
+            db.commit()
+            log_message(db, "总结失败", f"任务 {task_id} 的一页纸总结生成失败：{msg}", None, task_id)
+            db.commit()
+        except Exception:
+            pass
+        return {"ok": False, "error": msg}
+
     try:
         task = db.query(Task).filter(Task.id == task_id).first()
         if not task:
@@ -2117,35 +2139,27 @@ async def write_task_summary(task_id: int) -> dict:
             # 以前这里只看子任务，于是讨论跑完的任务永远生成不出总结（卡片空白）。
             rows = [("平台定稿（讨论模式）", task.result)]
         if not rows:
-            return {"ok": False, "error": "这个任务还没有任何产出，没法总结"}
+            return _fail("这个任务还没有任何产出，没法总结")
         actual, _ = ai_engine.pick("glm")
         if not actual:
-            return {"ok": False, "error": "没有可用的 AI 引擎（未配置密钥）"}
+            return _fail("没有可用的 AI 引擎（未配置密钥）")
         usage = {}
         text = await ai_engine.chat(actual, _summary_prompt(task, rows), usage_out=usage)
         text = (text or "").strip()
         if not text:
-            return {"ok": False, "error": "AI 返回了空内容"}
+            return _fail("AI 返回了空内容")
         record_usage(db, task_id=task_id, user_id=task.created_by, engine=actual,
                      step="总结", usage=usage)
         db.query(Task).filter(Task.id == task_id).update(
-            {Task.summary: text[:4000], Task.summary_at: datetime.now(), Task.summary_error: None},
+            {Task.summary: text[:4000], Task.summary_at: datetime.now(),
+             Task.summary_error: None, Task.summary_tries: 0},
             synchronize_session=False)
         db.commit()
         return {"ok": True, "engine": actual, "chars": len(text)}
     except Exception as e:
         msg = (str(e) if isinstance(e, ai_engine.AIError) else f"{type(e).__name__}: {e}")[:300]
         print(f"⚠️  写总结失败（task={task_id}）：{msg}", file=sys.stderr)
-        try:
-            db.rollback()
-            db.query(Task).filter(Task.id == task_id).update(
-                {Task.summary_error: msg[:500]}, synchronize_session=False)
-            db.commit()
-            log_message(db, "总结失败", f"任务 {task_id} 的一页纸总结生成失败：{msg}", None, task_id)
-            db.commit()
-        except Exception:
-            pass
-        return {"ok": False, "error": msg}
+        return _fail(msg)
     finally:
         db.close()
 
@@ -2519,6 +2533,10 @@ async def task_detail(request: Request, task_id: int, db: Session = Depends(get_
             )
         elif subs:
             action_block = '<div class="flash ok">✅ 全部子任务已完成</div>'
+        elif _is_discuss_mode(task):
+            action_block = ('<div class="flash ok">💬 这个任务走的是讨论模式：各岗位上黑板 → 争议 → 共识 → 平台定稿。'
+                            '讨论本来就没有子任务，0/0 是正常的，进度看下面的讨论黑板；'
+                            '跑完会自动定稿并写一页纸总结。</div>')
         else:
             _dn = (task.dispatch_note or "").strip()
             _dn_html = (""
@@ -2736,6 +2754,13 @@ AI_STEP_HINT = {
 }
 
 
+def _is_discuss_mode(task) -> bool:
+    """这个任务走的是讨论（各岗位上黑板、平台定稿）而不是流水线。
+    v3.31：讨论任务天然「没有子任务」，以前被判成「已派发但 0 子任务」的半截态，
+    页面报错、自愈还会硬给它补 6 个流水线子任务，把正在进行的讨论搅黄。"""
+    return (task.mode or "").startswith("discuss")
+
+
 def _active_agents(db: Session) -> dict:
     return {a.role: a for a in db.query(Agent).filter(Agent.status == "active").all()}
 
@@ -2773,6 +2798,8 @@ def heal_half_dispatched(db: Session) -> list:
     agents = _active_agents(db)
     missing = [r for r, _, _ in DISPATCH_PLAN if r not in agents]
     for t in tasks:
+        if _is_discuss_mode(t):
+            continue                     # 讨论任务本来就没有子任务，不算半截
         if db.query(SubTask).filter(SubTask.task_id == t.id).count():
             continue
         if missing:
@@ -3875,6 +3902,9 @@ async def dispatch_task(task_id: int, request: Request, bg: BackgroundTasks,
         raise HTTPException(status_code=429, detail=reason)
     # v3.16 修正：状态已经是 dispatched 但一个子任务都没有时，以前这里直接返回「已派发」，
     # 按钮点多少次都没用，任务永久卡死。这种情况允许补建。
+    if _is_discuss_mode(task):
+        raise HTTPException(status_code=409,
+                            detail="这个任务走的是讨论模式（各岗位上黑板、平台定稿），不能同时派流水线。要走流水线请先「重置派发」。")
     sub_n = db.query(SubTask).filter(SubTask.task_id == task_id).count()
     repair = (task.status == "dispatched" and sub_n == 0)
     if task.status != "pending" and not repair:
