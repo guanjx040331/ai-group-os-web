@@ -48,7 +48,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ai as ai_engine
 
 # --------------------------------------------------------------------------- 配置
-APP_VERSION = "v3.29"
+APP_VERSION = "v3.30"
 
 # ---- 派发并发上限：防"点十下发四十次调用"把预算烧穿 ----
 # 同时最多跑几个任务；多出来的排队等前面跑完（不是拒绝，也不是静默丢弃）
@@ -309,6 +309,8 @@ class Task(Base):
     summary_at = Column(DateTime, nullable=True)
     # v3.27：总结失败的原因要留在页面上，否则卡片一片空白，用户不知道是没跑还是跑挂了
     summary_error = Column(Text, nullable=True)
+    # v3.30：派发与自愈的关键节点（谁、什么时候、建了几个、失败在哪一步），页面直接显示
+    dispatch_note = Column(Text, nullable=True)
     # v3.24（P0-1）：讨论质量评分（0-100）与分项说明，纯规则算，不花 token
     disc_score = Column(Integer, nullable=True)
     disc_notes = Column(Text, nullable=True)
@@ -937,6 +939,7 @@ REQUIRED_COLUMNS = {
               ("mode", "TEXT DEFAULT 'pipeline'"), ("fail_streak", "INTEGER DEFAULT 0"),
               ("circuit_open_at", "DATETIME"), ("share_token", "TEXT"),
               ("summary", "TEXT"), ("summary_at", "DATETIME"), ("summary_error", "TEXT"),
+              ("dispatch_note", "TEXT"),
               ("disc_score", "INTEGER"), ("disc_notes", "TEXT"),
               ("review_round", "INTEGER DEFAULT 0"), ("review_feedback", "TEXT"),
               ("review_failed", "INTEGER DEFAULT 0")],
@@ -1437,7 +1440,9 @@ def routine_tick():
 async def routine_loop():
     while True:
         try:
-            await asyncio.to_thread(_heal_once)     # v3.26：顺手检查有没有半截任务
+            _healed = await asyncio.to_thread(_heal_once)     # v3.30：顺手补建半截任务
+            for _tid in (_healed or []):
+                asyncio.create_task(run_ai_pipeline(_tid))
             n, exec_ids = await asyncio.to_thread(routine_tick)
             if n:
                 print(f"🗓️  例程：本次建单 {n} 条")
@@ -2515,9 +2520,15 @@ async def task_detail(request: Request, task_id: int, db: Session = Depends(get_
         elif subs:
             action_block = '<div class="flash ok">✅ 全部子任务已完成</div>'
         else:
+            _dn = (task.dispatch_note or "").strip()
+            _dn_html = (""
+                        if not _dn else
+                        '<div class="result" style="background:#f4f7fb;border:1px solid #cfd9e6;'
+                        'white-space:pre-wrap;font-size:13px;line-height:1.7;margin-top:10px">🩺 派发诊断（平台自己记的）：\n'
+                        + esc(_dn) + '</div>')
             action_block = ('<div class="flash err">⚠️ 这个任务状态是「已派发」，但一个子任务都没生成。'
-                            '派发本身只按固定 6 步建任务、不调 AI，出现这情况是旧版本一次提交被打断留下的半截状态。'
-                            '点下面的按钮补建。</div>'
+                            '平台每 30 秒会自己补建一次，通常不用你动手；等不到就点下面按钮手动补。</div>'
+                            + _dn_html +
                             f'<button class="btn btn-green" style="width:100%;margin-top:10px" '
                             f'onclick="act(\'/tasks/{task.id}/dispatch\')">🚀 重新派发</button>')
 
@@ -2725,27 +2736,74 @@ AI_STEP_HINT = {
 }
 
 
-def heal_half_dispatched(db: Session) -> int:
-    """v3.26：把「已派发但一个子任务都没有」的死任务退回待处理。
-    以前这种半截状态只能等用户自己点重新派发；部署重启留下的那些会一直躺着。"""
-    fixed = 0
-    for t in db.query(Task).filter(Task.status == "dispatched").all():
-        if db.query(SubTask).filter(SubTask.task_id == t.id).count() == 0:
+def _active_agents(db: Session) -> dict:
+    return {a.role: a for a in db.query(Agent).filter(Agent.status == "active").all()}
+
+
+def _note(task: Task, text: str):
+    """把派发/自愈的关键节点写在任务上，页面直接显示 —— 出问题不用靠猜。"""
+    stamp = now_bj().strftime("%m-%d %H:%M:%S")
+    line = f"[{stamp}] {text}"
+    task.dispatch_note = (((task.dispatch_note or "") + "\n" + line).strip())[-1500:]
+
+
+def _build_subtasks(db: Session, task: Task, agents: dict) -> int:
+    """按 DISPATCH_PLAN 给任务补齐子任务（已存在的标题跳过）。只 flush，提交时机由调用方定。"""
+    created = 0
+    for role, sub_title, sub_desc in DISPATCH_PLAN:
+        exists = (db.query(SubTask)
+                  .filter(SubTask.task_id == task.id, SubTask.title == sub_title).first())
+        if exists:
+            continue
+        db.add(SubTask(task_id=task.id, title=sub_title, description=sub_desc,
+                       assigned_to=agents[role].id, status="pending"))
+        created += 1
+    db.flush()
+    return created
+
+
+def heal_half_dispatched(db: Session) -> list:
+    """v3.30：不再只是「退回待处理」，而是直接把子任务补出来。
+    半截态（已派发 + 0 子任务）以前要用户自己点「重新派发」，现在 30 秒内自己长好并开跑。
+    返回补建成功的任务 id，调用方据此启动流水线。"""
+    fixed_ids = []
+    tasks = db.query(Task).filter(Task.status == "dispatched").all()
+    if not tasks:
+        return fixed_ids
+    agents = _active_agents(db)
+    missing = [r for r, _, _ in DISPATCH_PLAN if r not in agents]
+    for t in tasks:
+        if db.query(SubTask).filter(SubTask.task_id == t.id).count():
+            continue
+        if missing:
             db.query(Task).filter(Task.id == t.id).update({Task.status: "pending"}, synchronize_session=False)
-            fixed += 1
-    if fixed:
-        db.commit()
-        print(f"🔧 已自动修复 {fixed} 个「已派发但无子任务」的死任务，退回待处理")
-    return fixed
+            _note(t, f"自愈：岗位不全（缺 {', '.join(missing)}），退回待处理")
+            db.commit()
+            continue
+        try:
+            n = _build_subtasks(db, t, agents)
+            _note(t, f"自愈：发现「已派发但 0 子任务」，自动补建 {n} 个子任务并开跑")
+            db.commit()
+            log_message(db, "自愈补建",
+                        f"任务「{t.title}」是「已派发但一个子任务都没有」的半截状态，平台已自动补建 {n} 个子任务并开始执行。",
+                        None, t.id)
+            db.commit()
+            fixed_ids.append(t.id)
+        except Exception as e:
+            db.rollback()
+            print(f"⚠️  自愈补建失败（task={t.id}）：{type(e).__name__}: {e}", file=sys.stderr)
+    if fixed_ids:
+        print(f"🔧 自愈：补建并开跑 {len(fixed_ids)} 个半截任务")
+    return fixed_ids
 
 
-def _heal_once() -> int:
+def _heal_once() -> list:
     db = SessionLocal()
     try:
         return heal_half_dispatched(db)
     except Exception as e:
         print(f"⚠️  自愈任务失败：{e}", file=sys.stderr)
-        return 0
+        return []
     finally:
         db.close()
 
@@ -3843,17 +3901,13 @@ async def dispatch_task(task_id: int, request: Request, bg: BackgroundTasks,
 
     created = 0
     try:
-        for role, sub_title, sub_desc in DISPATCH_PLAN:
-            exists = db.query(SubTask).filter(SubTask.task_id == task_id, SubTask.title == sub_title).first()
-            if exists:
-                continue
-            db.add(SubTask(task_id=task_id, title=sub_title, description=sub_desc,
-                           assigned_to=agents[role].id, status="pending"))
-            created += 1
-        db.flush()
+        created = _build_subtasks(db, task, agents)
     except Exception as e:
         # rollback 会把上面的 dispatched 抢占一起撤销，状态天然回到 pending，不用再单独改
         db.rollback()
+        _t = db.query(Task).filter(Task.id == task_id).first()
+        if _t:
+            _note(_t, f"派发失败：{type(e).__name__}: {str(e)[:120]}")
         log_message(db, "派发失败",
                     f"任务「{task.title}」建子任务时出错：{type(e).__name__}: {str(e)[:120]}。状态已退回待处理。",
                     user, task_id)
@@ -3863,11 +3917,23 @@ async def dispatch_task(task_id: int, request: Request, bg: BackgroundTasks,
         # 一个子任务都没建出来：整体回滚，状态回到 pending，别留半截
         db.rollback()
         raise HTTPException(status_code=500, detail="派发失败：子任务一个都没建出来，状态已回滚为「待处理」，请再试一次")
+    _note(task, f"派发：建了 {created} 个子任务")
     log_message(db, "任务派发",
                 f"任务「{task.title}」已派发：需求分析 → 方案设计 → 执行处理 → 检查总结 → 财务审核，共 {created} 个子任务。",
                 user, task_id)
     audit(db, user, "派发任务", "task", task_id, f"生成 {created} 个子任务", request)
     db.commit()
+
+    # v3.30：提交后再数一遍。只要还是 0，立刻退回待处理 —— 绝不让「已派发但 0 子任务」留在页面上，
+    # 自愈循环 30 秒内也会再补一次。
+    _n_after = db.query(SubTask).filter(SubTask.task_id == task_id).count()
+    if _n_after == 0:
+        db.query(Task).filter(Task.id == task_id).update({Task.status: "pending"}, synchronize_session=False)
+        _t = db.query(Task).filter(Task.id == task_id).first()
+        if _t:
+            _note(_t, "派发自检：提交后子任务数仍为 0，已退回待处理")
+        db.commit()
+        raise HTTPException(status_code=500, detail="派发后自检发现子任务为 0，状态已退回待处理。自愈会再补一次，也可稍后重点一次派发")
 
     blockers = pipeline_blockers(db, task)
     if blockers:
