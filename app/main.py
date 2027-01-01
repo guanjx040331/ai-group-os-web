@@ -48,7 +48,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ai as ai_engine
 
 # --------------------------------------------------------------------------- 配置
-APP_VERSION = "v3.32"
+APP_VERSION = "v3.33"
 
 # ---- 派发并发上限：防"点十下发四十次调用"把预算烧穿 ----
 # 同时最多跑几个任务；多出来的排队等前面跑完（不是拒绝，也不是静默丢弃）
@@ -840,6 +840,10 @@ BASE_CSS = """
        手机上就是深底深字，几乎看不见 */
     .doc-text { color: #1f2328; }
     .doc-text strong { color: #10151b; font-weight: 700; }
+    /* v3.33：任务级产出块统一底色。以前每块自己写死浅色底（#fffaf3、#f7fbf8 之类）
+       又不写 color，深色模式下就是「浅底 + 浅字」，返工反馈根本读不出来 */
+    .result { background: #f7f9fc; border: 1px solid #e2e8f0; border-radius: 8px; padding: 12px;
+              margin: 10px 0; white-space: pre-wrap; color: #2c3e50; line-height: 1.7; }
     .bar-row .track i { display: block; height: 100%; background: linear-gradient(90deg,#667eea,#2ecc71); }
     .bar-row .num { width: 62px; text-align: right; color: #2c3e50; flex: none; }
     table.simple { width: 100%; border-collapse: collapse; font-size: .93em; }
@@ -868,6 +872,7 @@ BASE_CSS = """
       table.simple th, table.simple td { border-bottom-color: #2a323e; }
       .doc-text { color: #e3e8f2; }
       .doc-text strong { color: #ffffff; }
+      .result { background: #12151b; border-color: #36404f; color: #e3e8f2; }
     }
 """
 
@@ -2526,11 +2531,19 @@ async def task_detail(request: Request, task_id: int, db: Session = Depends(get_
                 f'onclick="act(\'/tasks/{task.id}/ai-run\')">▶ 继续 AI 执行</button>'
             )
         elif failed_n or any(s.status != "completed" for s in subs):
-            action_block = (
-                f'<div class="flash ok">🚀 已派发{hint}。点下面的按钮让 AI 接着跑（已完成的步骤会跳过）。</div>'
-                f'<button class="btn btn-green" style="width:100%;margin-top:10px" '
-                f'onclick="act(\'/tasks/{task.id}/ai-run\')">▶ 继续 AI 执行</button>'
-            )
+            # v3.33：AI 正在自己跑的时候不再给「继续 AI 执行」按钮 —— 以前这句和下面的
+            # 「AI 正在执行」会同时出现，用户以为卡住了就再点一次，白白多一轮并发。
+            if task.id in PIPELINE_RUNNING or task.id in PIPELINE_WAITING:
+                _queue = "（并发已满，正在排队）" if task.id in PIPELINE_WAITING else ""
+                action_block = (f'<div class="flash ok">🤖 AI 正在自己跑{_queue}：已完成 {finished}/{len(subs)} 步，'
+                                f'页面每 8 秒自动刷新，不用点任何按钮。</div>')
+            else:
+                action_block = (
+                    f'<div class="flash ok">🚀 已派发{hint}。AI 这次没在跑（跑完了或被打断），'
+                    f'点下面的按钮可以接着跑，已完成的步骤会跳过。</div>'
+                    f'<button class="btn btn-green" style="width:100%;margin-top:10px" '
+                    f'onclick="act(\'/tasks/{task.id}/ai-run\')">▶ 继续 AI 执行</button>'
+                )
         elif subs:
             action_block = '<div class="flash ok">✅ 全部子任务已完成</div>'
         elif _is_discuss_mode(task):
@@ -2541,8 +2554,7 @@ async def task_detail(request: Request, task_id: int, db: Session = Depends(get_
             _dn = (task.dispatch_note or "").strip()
             _dn_html = (""
                         if not _dn else
-                        '<div class="result" style="background:#f4f7fb;border:1px solid #cfd9e6;'
-                        'white-space:pre-wrap;font-size:13px;line-height:1.7;margin-top:10px">🩺 派发诊断（平台自己记的）：\n'
+                        '<div class="result" style="font-size:13px;line-height:1.7;margin-top:10px">🩺 派发诊断（平台自己记的）：\n'
                         + esc(_dn) + '</div>')
             action_block = ('<div class="flash err">⚠️ 这个任务状态是「已派发」，但一个子任务都没生成。'
                             '平台每 30 秒会自己补建一次，通常不用你动手；等不到就点下面按钮手动补。</div>'
@@ -2581,7 +2593,7 @@ async def task_detail(request: Request, task_id: int, db: Session = Depends(get_
         <div class="card" style="border-left:4px solid #c0392b">
           <h3>⛔ 返工 {MAX_REVIEW_ROUNDS} 轮仍未通过验收</h3>
           <p class="muted">六步都跑完了，但检查总结最后仍判不通过 —— 这不是"已经好了"，方案还得改。问题清单在下面。</p>
-          <div class="result" style="background:#fdecea;border-color:#f0a8a2;color:#a3281c;white-space:pre-wrap">{esc(task.review_feedback or '')}</div>
+          <div class="result" style="border-left:3px solid #c0392b">{esc(task.review_feedback or '')}</div>
         </div>
         """
     if task.review_round:
@@ -2589,7 +2601,7 @@ async def task_detail(request: Request, task_id: int, db: Session = Depends(get_
         <div class="card" style="border-left:4px solid #e67e22">
           <h3>🔁 已自动返工 {task.review_round} 轮</h3>
           <p class="muted">检查总结判了不通过，平台把问题清单写回方案、重跑后面几步。最多返工 {MAX_REVIEW_ROUNDS} 轮，再不过就停下等人。</p>
-          <div class="result" style="background:#fffaf3;border-color:#f0d3a8;white-space:pre-wrap">{esc(task.review_feedback or '')}</div>
+          <div class="result" style="border-left:3px solid #e67e22">{esc(task.review_feedback or '')}</div>
         </div>
         """
 
@@ -2609,8 +2621,8 @@ async def task_detail(request: Request, task_id: int, db: Session = Depends(get_
         _serr = (task.summary_error or "").strip()
         _serr_html = ""
         if _serr:
-            _serr_html = ('<div class="result" style="background:#fdecea;border-color:#f0a8a2;color:#a3281c;'
-                          'white-space:pre-wrap;margin-bottom:10px">⚠️ 上次生成失败：' + esc(_serr) + '</div>')
+            _serr_html = ('<div class="flash err" style="white-space:pre-wrap;margin-bottom:10px">⚠️ 上次生成失败：'
+                          + esc(_serr) + '</div>')
         summary_html = (
             '<div class="card" style="border-left:4px solid #95a5a6">'
             '<h3>📝 一页纸总结</h3>'
@@ -2629,7 +2641,7 @@ async def task_detail(request: Request, task_id: int, db: Session = Depends(get_
           <div style="margin-bottom:10px">
             <button class="btn btn-ghost btn-sm" onclick="openShare()">🔗 只读链接（整段复制 / 发给别人）</button>
           </div>
-          <div class="result doc-text" style="background:#f7fbf8;border:1px dashed #b7ddc7;padding:14px;border-radius:8px;white-space:pre-wrap;line-height:1.8">{esc(task.result)}</div>
+          <div class="result doc-text" style="border:1px dashed #b7ddc7">{esc(task.result)}</div>
         </div>
         """
 
@@ -2658,10 +2670,12 @@ async def task_detail(request: Request, task_id: int, db: Session = Depends(get_
         action_block += (f'<div style="margin-top:10px"><a class="btn btn-ghost btn-sm" '
                          f'href="/tasks/{task.id}/discuss">💬 查看讨论黑板（{disc_n} 条发言）</a>{_sc_txt}</div>')
 
-    if task.id in PIPELINE_WAITING:
+    # v3.33：上面「正在自己跑」那条已经说明过进度，这里就别再叠一遍
+    _said_running = "AI 正在自己跑" in action_block
+    if task.id in PIPELINE_WAITING and not _said_running:
         action_block += (f'<div class="flash" style="background:#eef3ff;border-color:#a9c2f0;color:#26467f">'
                          f'⏳ 已排队：并发上限 {AI_MAX_CONCURRENT_TASKS} 个任务，前面跑完自动开始。</div>')
-    elif task.id in PIPELINE_RUNNING and not task.circuit_open_at:
+    elif task.id in PIPELINE_RUNNING and not task.circuit_open_at and not _said_running:
         action_block += (f'<div class="flash" style="background:#eafaf1;border-color:#a8dfc1;color:#1e6b45">'
                          f'🤖 AI 正在执行，页面每 8 秒自动刷新（切到后台就停）。</div>')
 
