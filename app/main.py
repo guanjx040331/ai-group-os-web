@@ -49,7 +49,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ai as ai_engine
 
 # --------------------------------------------------------------------------- 配置
-APP_VERSION = "v3.43"
+APP_VERSION = "v3.44"
 
 # ---- 派发并发上限：防"点十下发四十次调用"把预算烧穿 ----
 # 同时最多跑几个任务；多出来的排队等前面跑完（不是拒绝，也不是静默丢弃）
@@ -2457,20 +2457,44 @@ def review_check(step1_text: str, summary: str, strict_first: bool = True) -> tu
     if not acs:
         if strict_first:
             return (False,
-                    "第 1 步「需求分析」没有给出编号验收标准（AC-1、AC-2…），第 5 步无法逐条核对。"
-                    "请先在需求分析里补齐编号 AC，再往下检查。", "需求分析")
+                    "- 归属：第 1 步「需求分析」 ｜ 问题：没有给出编号验收标准（AC-1、AC-2…）"
+                    " ｜ 影响：第 5 步无法逐条核对。请先在需求分析里补齐编号 AC，再往下检查。", "需求分析")
         ok, issues = judge_review(summary)
-        return ok, issues, ("检查总结" if not ok else "")
+        if ok:
+            return True, "", ""
+        # v3.44：有「归属」就打到那一步；没有归属先回「检查总结」自己重写一遍（最便宜），
+        # 而不是一上来就退回方案设计、把后面 4 步全拖着重跑。
+        return False, issues, (_owner_target(issues) or "检查总结")
     missing = []
     for n in acs:
         if not re.search(rf"AC[\s\-_]?{n}\b[^\n]{{0,40}}(通过|不通过)", summary or ""):
             missing.append(n)
     if missing:
+        # v3.44：平台自己判出来的问题也按「归属」格式写，和第 5 步产出的问题清单同一口径
         return (False,
-                "检查总结缺少逐条核对：" + "、".join(f"AC-{n}" for n in missing) +
-                "。每条 AC 必须单独写一行「AC-n：通过/不通过 —— 证据：…」。", "检查总结")
+                "- 归属：第 5 步「检查总结」 ｜ 问题：缺少逐条核对 " + "、".join(f"AC-{n}" for n in missing) +
+                " ｜ 影响：验收结论没有逐条对号，不可信。"
+                "每条 AC 必须单独写一行「AC-n：通过/不通过 —— 证据：…」。", "检查总结")
     ok, issues = judge_review(summary)
-    return ok, issues, ("检查总结" if not ok else "")
+    if ok:
+        return True, "", ""
+    return False, issues, (_owner_target(issues) or "检查总结")
+
+
+def _owner_target(issues: str) -> str:
+    """v3.44：解析第 5 步按固定格式给出的「归属：第 N 步「步骤名」」，取最早的那一步。
+    有归属就照它打回，不再靠关键词猜；没有归属返回空串，交给调用方决定。"""
+    t = issues or ""
+    seq = [x for _r, x, _i in DISPATCH_PLAN]
+    own = []
+    for m in re.finditer(r"归属[:：]\s*(?:第\s*)?([1-9])\s*步", t):
+        i = int(m.group(1)) - 1
+        if 0 <= i < len(seq):
+            own.append(i)
+    for name in seq:                                    # 「归属：任务执行」这种只写名字的
+        if re.search(r"归属[:：][^\n]{0,12}" + re.escape(name), t):
+            own.append(seq.index(name))
+    return seq[min(own)] if own else ""
 
 
 def _review_target(issues: str) -> str:
@@ -2486,6 +2510,9 @@ def _review_target(issues: str) -> str:
     """
     t = issues or ""
     seq = [t for _r, t, _i in DISPATCH_PLAN]
+    own = _owner_target(t)
+    if own:
+        return own
     if any(w in t for w in ("AC 缺失", "没有给出编号", "没有编号验收标准", "验收标准无法核对", "不可核对")):
         return "需求分析"
     hits = [(t.find(name), name) for name in seq if name and name in t]
@@ -3283,7 +3310,11 @@ AI_STEP_HINT = {
                "「3. 遇到的问题与处理」「4. 下一步建议」。"),
     "检查总结": ("严格按 4 个小节作答，标题就用：「1. 逐条核对」（把第一步给出的每条 AC 编号各写一行，格式固定为 "
                "`AC-1：通过 / 不通过 —— 证据：…`，一条都不许漏；没有编号可对时写「AC 缺失」）"
-               "「2. 发现的问题」「3. 修复建议」「4. 验收结论」（写明通过/不通过）。"
+               "「2. 发现的问题」每条单独一行、格式固定为 "
+               "`- 归属：第 N 步「步骤名」 ｜ 问题：… ｜ 影响：…`，"
+               "N 必须是这次任务的真实步骤序号、步骤名照抄页面上的名字；确实不属于任何一步就写「归属：整体」。"
+               "这一步是为了让返工打在正确的地方，不许含糊写「某一步」"
+               "「3. 修复建议」「4. 验收结论」（写明通过/不通过）。"
                "如果上游产出是占位符、伪代码，或者明说了缺材料：验收结论直接写「材料不足 · 不具备验收条件」，"
                "在第 2 小节列出到底缺什么材料，不要逐条去挑伪代码的毛病 —— 那只会让返工空转、白烧 token。"),
     "财务审核": "严格按 4 个小节作答，标题就用：「1. 预计成本」（给出量化口径）「2. 预算是否超支」「3. 投入产出比与回本周期」「4. 财务与合规风险」；没数据就用假设并标明。",
