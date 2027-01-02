@@ -49,7 +49,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ai as ai_engine
 
 # --------------------------------------------------------------------------- 配置
-APP_VERSION = "v3.42"
+APP_VERSION = "v3.43"
 
 # ---- 派发并发上限：防"点十下发四十次调用"把预算烧穿 ----
 # 同时最多跑几个任务；多出来的排队等前面跑完（不是拒绝，也不是静默丢弃）
@@ -367,6 +367,8 @@ class SubTask(Base):
     failed_at = Column(DateTime, nullable=True)
     # v3.7：超时提醒时间戳（步骤级），同样只提醒一次
     timeout_notified_at = Column(DateTime, nullable=True)
+    # v3.43：返工前的上一版正文。返工时不清空它，重跑按「定点修订」而不是从零重写
+    prev_result = Column(Text, nullable=True)
     task = relationship("Task", back_populates="subtasks")
     agent = relationship("Agent", back_populates="subtasks")
 
@@ -1040,6 +1042,7 @@ REQUIRED_COLUMNS = {
         ("completed_at", "DATETIME"),
         ("failed_at", "DATETIME"),
         ("timeout_notified_at", "DATETIME"),
+        ("prev_result", "TEXT"),
     ],
     "messages": [("subtask_id", "INTEGER")],
 }
@@ -2471,11 +2474,32 @@ def review_check(step1_text: str, summary: str, strict_first: bool = True) -> tu
 
 
 def _review_target(issues: str) -> str:
-    """往回打给谁：问题在"怎么写"就回方案设计，问题在"没做/没代码"就回执行处理。"""
-    if any(w in (issues or "") for w in ("验收标准", "AC-", "AC 缺失")):
+    """往回打给谁（v3.43：只回退必要的那一步，不再一律回第 1 步）。
+
+    判据顺序：
+    1) 问题清单**点了名**的步骤 → 回最早被点名的那一步（早修早好，后面的步骤反正要跟着重跑）；
+       支持「第 N 步」写法。
+    2) 明确说「验收标准本身写不出来 / 没编号」→ 回「需求分析」（这是设计缺陷，改下游没用）。
+    3) 有 AC 但没兑现：按问题里的证据类型判断卡在哪一步 —— 说「未执行/环境不具备/没证据」回「任务执行」，
+       说「代码/实现/跑不通」回「执行处理」，说「成本/预算/佣金」回「财务审核」。
+    4) 都判不出来才回「方案设计」。
+    """
+    t = issues or ""
+    seq = [t for _r, t, _i in DISPATCH_PLAN]
+    if any(w in t for w in ("AC 缺失", "没有给出编号", "没有编号验收标准", "验收标准无法核对", "不可核对")):
         return "需求分析"
-    if any(w in (issues or "") for w in ("代码", "实现", "未实现", "函数", "片段", "跑不通")):
+    hits = [(t.find(name), name) for name in seq if name and name in t]
+    m = re.search(r"第\s*([1-9])\s*步", t)
+    if m and 1 <= int(m.group(1)) <= len(seq):
+        hits.append((0, seq[int(m.group(1)) - 1]))
+    if hits:
+        return min(hits)[1]
+    if any(w in t for w in ("未执行", "环境不具备", "没有证据", "无证据", "不能作为证据")):
+        return "任务执行"
+    if any(w in t for w in ("代码", "实现", "未实现", "函数", "片段", "跑不通")):
         return "执行处理"
+    if any(w in t for w in ("财务", "成本", "预算", "佣金", "费用")):
+        return "财务审核"
     return "方案设计"
 
 
@@ -2933,6 +2957,9 @@ async def task_detail(request: Request, task_id: int, db: Session = Depends(get_
 
         is_finance = (s.title == "财务审核")
         # v3.39：执行员这一步最容易把「计划」写成「真跑过」。卡片上先把边界说清楚。
+        rev_note = ('<p class="muted" style="color:#8e44ad;margin:4px 0 0">🔁 本轮为返工修订：'
+                    f'已带上一版 {len(s.prev_result or "")} 字，只按问题清单定点修改。</p>'
+                    if (s.prev_result or "").strip() else '')
         exec_note = ('<p class="muted" style="color:#e67e22;margin:4px 0 0">'
                      '⚠️ 平台侧跑不到你本机（Termux / ~/fin）的文件与脚本。这一步的产出是命令清单 + 状态声明；'
                      '除非正文第一行写了「【执行状态：真跑】」，否则里面的输出都不是真实执行结果。'
@@ -2945,6 +2972,7 @@ async def task_detail(request: Request, task_id: int, db: Session = Depends(get_
         <div class="subtask" data-subtask-id="{s.id}" style="border-left-color:{left_color}">
           <div class="row"><h4>{idx}. {esc(s.title)}{badge_fin} <span class="badge" style="background:{color}">{text}</span></h4></div>
           <p class="muted">{esc(s.description or '')}　·　👤 {esc(agent_name)}{retry_txt}{time_txt}</p>
+          {rev_note}
           {exec_note}
           {error_html}
           {result_html}
@@ -3492,8 +3520,14 @@ async def _run_pipeline_body(task_id: int):
                                 f"同时列明 {len(BLIND_SPOTS)} 处平台看不到的路径。",
                                 _user(db, creator_id), task_id, sub_id)
                     db.commit()
+                _revision = (cur.prev_result or "").strip()
+                if _revision:
+                    log_message(db, "返工修订",
+                                f"「{sub_title}」带上一版正文 {len(_revision)} 字重跑，按问题清单定点修改。",
+                                _user(db, creator_id), task_id, sub_id)
+                    db.commit()
                 _prompt = _ai_prompt_raw(task_title, task_desc, sub_title, prev,
-                                         project_ctx, review_ctx, _extra, _materials)
+                                         project_ctx, review_ctx, _extra, _materials, _revision)
 
                 # v3.38：这一家被限流/5xx/超时，就换下一家已配密钥的引擎接着试，
                 # 不再一次 429 就把整条流水线判死。换过谁、为什么换，全部写进流水与子任务卡片。
@@ -3590,18 +3624,23 @@ async def _run_pipeline_body(task_id: int):
             _idx = next((i for i, x in enumerate(_seq) if x.title == _redo_to), None)
             if _idx is None:
                 break
+            _kept = 0
             for _x in _seq[_idx:]:
-                db.query(SubTask).filter(SubTask.id == _x.id).update(
-                    {SubTask.status: "pending", SubTask.result: None, SubTask.error_message: None,
-                     SubTask.error_type: None, SubTask.format_ok: None,
-                     SubTask.started_at: None, SubTask.completed_at: None, SubTask.failed_at: None},
-                    synchronize_session=False)
+                _upd = {SubTask.status: "pending", SubTask.result: None, SubTask.error_message: None,
+                        SubTask.error_type: None, SubTask.format_ok: None,
+                        SubTask.started_at: None, SubTask.completed_at: None, SubTask.failed_at: None}
+                if (_x.result or "").strip():
+                    # v3.43：上一版正文不丢，重跑时按「定点修订」写，不从零重写
+                    _upd[SubTask.prev_result] = _x.result
+                    _kept += 1
+                db.query(SubTask).filter(SubTask.id == _x.id).update(_upd, synchronize_session=False)
             _t1 = db.query(Task).filter(Task.id == task_id).first()
             if _t1:
                 _t1.review_round = review_round
                 _t1.review_feedback = f"第 {review_round} 轮打回（回到「{_redo_to}」）：{_redo_issues[:1500]}"
             log_message(db, "评审打回",
-                        f"第 {review_round} 轮：检查总结判不通过，打回「{_redo_to}」重跑。问题清单已写进下一步提示词。",
+                        f"第 {review_round} 轮：检查总结判不通过，打回「{_redo_to}」重跑。问题清单已写进下一步提示词。"
+                        f"其中 {_kept} 步保留了上一版正文，重跑时按修订写、不从零重写。",
                         _user(db, creator_id), task_id)
             db.commit()
 
@@ -3687,7 +3726,7 @@ def _real_materials(db: Session, task, sub_title: str, limit: int = 3):
 
 def _ai_prompt_raw(task_title: str, task_desc: str, sub_title: str, prev: list,
                    project_ctx: str = "", review_ctx: str = "", hint_extra: str = "",
-                   materials: str = "") -> str:
+                   materials: str = "", revision: str = "") -> str:
     ctx = "\n\n".join(f"【{t}】\n{(r or '')[:800]}" for t, r in prev) or "（这是第一步）"
     # v3.37：自定义岗位的步骤没有内置提示词，用该岗位的职责说明当要求
     hint = hint_extra.strip() or AI_STEP_HINT.get(sub_title, "完成本步骤。")
@@ -3697,6 +3736,11 @@ def _ai_prompt_raw(task_title: str, task_desc: str, sub_title: str, prev: list,
     if review_ctx:
         head += ("【上一轮验收未通过，这一版必须先把下面的问题解决掉，否则还会被打回】\n"
                  f"{review_ctx[:2000]}\n\n")
+    if revision:
+        head += ("【上一版产出（返工前写的，其中与问题清单无关的部分仍然有效）】\n"
+                 f"{revision[:2500]}\n\n"
+                 "本次是返工修订，不是从零重写：只改与上面问题清单相关的部分，"
+                 "已经成立的段落和数据原样保留，不要为了显得不一样而改措辞。\n\n")
     return (
         head +
         f"任务标题：{task_title}\n"
