@@ -49,7 +49,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ai as ai_engine
 
 # --------------------------------------------------------------------------- 配置
-APP_VERSION = "v3.55"
+APP_VERSION = "v3.56"
 
 # ---- 派发并发上限：防"点十下发四十次调用"把预算烧穿 ----
 # 同时最多跑几个任务；多出来的排队等前面跑完（不是拒绝，也不是静默丢弃）
@@ -1479,6 +1479,117 @@ def compute_pool_gate(db: Session, project_id: int) -> dict:
             "days": n, "on_days": len(on_days), "threshold": round(GATE_THR * 100, 2)}
 
 
+# v3.56：出网探针 —— 线上容器到底能不能访问行情源，用 /healthz 直接看，不用登录、不猜。
+EGRESS_STATE: dict = {"ok": None, "http": 0, "ms": 0, "host": "", "rows": 0, "err": "", "at": ""}
+EGRESS_EVERY_SEC = int(os.getenv("EGRESS_PROBE_SECONDS", "900"))     # 15 分钟探一次；0=只在启动时探一次
+
+
+def probe_egress(timeout: float = 8.0) -> dict:
+    """真打一次行情源，只取 5 根K线。返回能不能通、用了几毫秒、错误原文。
+    只做只读一次请求，不写库；失败不抛，全部记在返回值里。"""
+    import httpx
+    import time as _t
+    from urllib.parse import urlparse
+    url = KLINE_URL.format(symbol="sh510050", n=5)
+    host = urlparse(url).netloc
+    t0 = _t.time()
+    out = {"ok": False, "http": 0, "ms": 0, "host": host, "rows": 0, "err": "",
+           "at": now_bj().strftime("%Y-%m-%d %H:%M:%S")}
+    try:
+        r = httpx.get(url, timeout=timeout, headers=KLINE_UA)
+        out["http"] = r.status_code
+        d = ((r.json() or {}).get("data") or {}).get("sh510050") or {}
+        rows = d.get("qfqday") or d.get("day") or []
+        out["rows"] = len(rows)
+        out["ok"] = r.status_code == 200 and len(rows) > 0
+        if not out["ok"]:
+            out["err"] = f"HTTP {r.status_code}，返回里没有K线（{r.text[:120]}）"
+    except Exception as e:
+        out["err"] = f"{type(e).__name__}: {str(e)[:160]}"
+    out["ms"] = int((_t.time() - t0) * 1000)
+    EGRESS_STATE.update(out)
+    return out
+
+
+async def egress_loop():
+    """启动先探一次，之后每 EGRESS_EVERY_SEC 秒探一次；0 表示只探一次。"""
+    await asyncio.to_thread(probe_egress)
+    if EGRESS_EVERY_SEC <= 0:
+        return
+    while True:
+        await asyncio.sleep(EGRESS_EVERY_SEC)
+        try:
+            await asyncio.to_thread(probe_egress)
+        except Exception as e:
+            print(f"⚠️  出网探针异常：{e}", file=sys.stderr)
+
+
+def _prev_trade_day(ref) -> "date":
+    """上一交易日（只按周末退，不含法定节假日表 —— 平台没有节假日日历，别假装有）。"""
+    d = ref - timedelta(days=1)
+    while d.isoweekday() > 5:
+        d = d - timedelta(days=1)
+    return d
+
+
+def quote_freshness(db: Session, project_id: int) -> dict:
+    """行情新鲜度自检：每个标的库里最后一根K线的日期 vs 上一交易日。
+    这是「盘前自检」里唯一能由平台自己判的那部分：行情到没到今天。"""
+    today = now_bj().date()
+    want = _prev_trade_day(today) if today.isoweekday() <= 5 else _prev_trade_day(today + timedelta(days=1))
+    items = db.query(WatchItem).filter(WatchItem.project_id == project_id,
+                                       WatchItem.enabled == True).all()      # noqa: E712
+    if not items:
+        return {"ok": False, "msg": "盯盘清单为空，没东西可自检"}
+    syms = [i.symbol for i in items]
+    last: dict = {}
+    for sym, d in db.query(Quote.symbol, Quote.date).filter(Quote.symbol.in_(syms)).all():
+        if not last.get(sym) or d > last[sym]:
+            last[sym] = d
+    stale, missing = [], []
+    for i in items:
+        d = last.get(i.symbol)
+        if not d:
+            missing.append(i.symbol)
+        elif d < want.strftime("%Y-%m-%d"):
+            stale.append(f"{i.symbol}({d})")
+    weekend = today.isoweekday() > 5
+    return {"ok": True, "want": want.strftime("%Y-%m-%d"), "stale": stale, "missing": missing,
+            "weekend": weekend, "n": len(items),
+            "today_is_trade_day": not weekend}
+
+
+# v3.56：例程「平台能不能自己干」的判定 —— 只认平台真有代码的那几类，其余明说为什么不能。
+SELFCOMPUTE_RULES = [
+    ("fetch_daily", ("抓日线", "日线", "行情采集", "采集行情", "下载行情"),
+     "平台自己去行情源抓前复权日线并写库"),
+    ("gate_calc", ("闸门", "过闸", "池20日", "池等权", "20日滚动"),
+     "平台按 gate_lamp 口径算池等权 20 日闸门"),
+    ("quote_fresh", ("盘前自检", "行情新鲜", "数据自检", "休市", "新鲜度"),
+     "平台比对库里最后一根K线日期与上一交易日，判行情有没有更新"),
+]
+SELFCOMPUTE_NO = [
+    (("复盘", "写入飞书表", "飞书表", "台账", "记账"), "要写飞书表/台账文件 —— 那些文件在你手机里，平台读不到也写不进"),
+    (("飞书", "私聊", "推送", "提醒"), "要发飞书/推送 —— 平台没有你的推送凭据（走你本机的 bot_push.py）"),
+    (("app 刷新", "app刷新", "发布", "重建", "部署"), "要重建并发布 App —— 那会动 Railway 部署，属生产链，平台内不做"),
+    (("下单", "条件单", "成交", "买卖", "挂单"), "涉及下单/条件单 —— 按纪律必须你本人确认，平台不代替下单"),
+    (("模拟记账", "影子", "盘中模拟", "取价"), "依赖你本机 5 分钟线取价与记账脚本，平台没有同源数据"),
+]
+
+
+def suggest_selfcompute(r) -> "tuple":
+    """按例程的名字+清单文本猜「平台能不能自己干」。返回 (executor, reason)。
+    executor 为空表示不能/猜不出，reason 写清为什么 —— 不假装 13 条全都能改。"""
+    text = ((r.name or "") + " " + (r.checklist or "")).lower()
+    for ex, keys, why in SELFCOMPUTE_RULES:
+        if any(k.lower() in text for k in keys):
+            return ex, why
+    for keys, why in SELFCOMPUTE_NO:
+        if any(k.lower() in text for k in keys):
+            return "", why
+    return "", "看不出这条要干什么；平台没有对应能力，保持等外部回填"
+
+
 def run_routine_job(db: Session, r: "Routine"):
     """平台自己干这一步，返回 (status, report)。"""
     import time as _t
@@ -1503,6 +1614,25 @@ def run_routine_job(db: Session, r: "Routine"):
         if bad:
             msg += f"；失败 {len(bad)}：" + "，".join(bad[:6])
         return ("ok" if ok else "fail"), msg
+    if r.executor == "quote_fresh":
+        f = quote_freshness(db, r.project_id)
+        if not f.get("ok"):
+            return "fail", f.get("msg", "自检失败")
+        if f["weekend"] or not f["today_is_trade_day"]:
+            # 休市不等于数据齐全：从来没抓过的标的照样要点名，否则「自检跳过」会盖住真问题
+            msg = (f"今天{_WEEKDAY_CN.get(str(now_bj().isoweekday()), '')}休市，自检跳过；"
+                   f"库里最新应到 {f['want']}")
+            if f["missing"]:
+                msg += (f"；但 {len(f['missing'])} 只从没抓过行情：" + "，".join(f["missing"][:6]))
+            return "ok", msg
+        if f["missing"]:
+            return "fail", (f"有 {len(f['missing'])} 只从没抓过行情："
+                            + "，".join(f["missing"][:6]) + "；先跑一次抓日线")
+        if f["stale"]:
+            return "fail", (f"{len(f['stale'])}/{f['n']} 只行情没到 {f['want']}（也可能是法定节假日休市——"
+                            f"平台没有节假日日历，只按周末退）："
+                            + "，".join(f["stale"][:6]) + "；先补抓一次日线")
+        return "ok", f"{f['n']} 只行情都已到 {f['want']}"
     if r.executor == "gate_calc":
         g = compute_pool_gate(db, r.project_id)
         if not g["ok"]:
@@ -1685,6 +1815,7 @@ async def lifespan(_: FastAPI):
     init_db()
     _load_dynamic_engines()   # v3.47：把平台内登记的引擎装回内存（重启后仍然可用）
     _load_engine_mutes()      # v3.55：把「停用但保留密钥」的名单装回内存
+    asyncio.create_task(egress_loop())   # v3.56：探一次行情源能不能通，结果进 /healthz
     _heal_once()          # v3.26：重启后先把上次留下的半截任务收干净
     sweeper = None
     if TIMEOUT_TASK_MIN >= 0 or TIMEOUT_SUB_MIN >= 0:
@@ -1807,6 +1938,7 @@ async def healthz(db: Session = Depends(get_db)):
         "ai_engines": len(ai_engine.SPECS),
         "ai_configured": ai_engine.any_configured(),
         "ai_muted": sorted(ai_engine.MUTED.keys()),      # v3.55：停用但保留密钥的（名字而已，不含密钥）
+        "egress": dict(EGRESS_STATE),                    # v3.56：上线容器能不能访问行情源（不含任何凭据）
     }
 
 
@@ -8228,6 +8360,48 @@ def _routine_state_today(r: Routine, today: str) -> str:
     return r.last_status or "pending"
 
 
+def _egress_text() -> str:
+    e = EGRESS_STATE
+    if not e.get("at"):
+        return "还没探过（进程刚起，几秒后再看）"
+    if e.get("ok"):
+        return ("<b style='color:#27ae60'>通</b>（" + esc(e.get('host', '')) + "，HTTP "
+                + str(e.get('http')) + "，" + str(e.get('rows')) + " 根K线，"
+                + str(e.get('ms')) + "ms，探于 " + esc(e.get('at', '')) + "）")
+    return ("<b style='color:#e74c3c'>不通</b>（" + esc(e.get('host', '')) + "，HTTP "
+            + str(e.get('http')) + "，" + str(e.get('ms')) + "ms，"
+            + esc(e.get('err', '')) + "，探于 " + esc(e.get('at', '')) + "）")
+
+
+def _selfcompute_panel(rows, admin: bool) -> str:
+    """把「还没交给平台」的例程分成两拨：能接的（给按钮）和接不了的（给理由）。"""
+    can, cannot = [], []
+    for r in rows:
+        if (r.executor or "").strip():
+            continue
+        sug, why = suggest_selfcompute(r)
+        (can if sug else cannot).append((r, sug, why))
+    if not can and not cannot:
+        return ""
+    head = (f'<div class="card"><h3 style="margin-top:0">平台能接的手动活</h3>'
+            f'<p class="muted">现在还等外部回填的有 <b>{len(can) + len(cannot)}</b> 条：'
+            f'其中 <b style="color:#8e44ad">{len(can)}</b> 条平台有对应代码、能改成自算；'
+            f'<b style="color:#e67e22">{len(cannot)}</b> 条替不了（下面逐条写原因）。</p>')
+    items = ""
+    for r, sug, why in can:
+        items += (f'<li>{esc(r.at_time)} <b>{esc(r.name)}</b> → 可改 <code>{esc(sug)}</code>'
+                  f'<span class="muted">（{esc(why)}）</span></li>')
+    if items:
+        head += f'<p style="margin:8px 0 4px"><b>能接的</b>（在表格里点「改成平台自算」即可）：</p><ul>{items}</ul>'
+    items2 = ""
+    for r, sug, why in cannot:
+        items2 += f'<li>{esc(r.at_time)} <b>{esc(r.name)}</b><span class="muted">：{esc(why)}</span></li>'
+    if items2:
+        head += (f'<p style="margin:8px 0 4px"><b>接不了的</b>（平台不假装能做）：</p>'
+                 f'<ul class="muted">{items2}</ul>')
+    return head + '</div>'
+
+
 @app.get("/routines/dashboard", response_class=HTMLResponse)
 def routines_dashboard(request: Request, db: Session = Depends(get_db)):
     """v3.53：例程执行器看板 —— 哪些是平台自己在跑的、哪些只是等外面回填，一眼看清。
@@ -8275,6 +8449,22 @@ def routines_dashboard(request: Request, db: Session = Depends(get_db)):
         if not result:
             result = ("最近回填 " + r.last_report_at.strftime("%m-%d %H:%M")) if r.last_report_at else "还没回填过"
         ops = ""
+        # v3.56：给「还没交给平台」的例程一条明确判定 —— 能接的给按钮，不能接的说清为什么
+        adv = ""
+        if not ex:
+            sug, why = suggest_selfcompute(r)
+            if is_admin(me) and sug and r.status == "active":
+                adv = (f'<div style="margin-top:4px"><form method="post" '
+                       f'action="/routines/{r.id}/selfcompute" style="display:inline">'
+                       f'<button class="btn btn-sm" style="background:#8e44ad">改成平台自算（{esc(sug)}）</button>'
+                       f'</form><div class="muted" style="font-size:12px;margin-top:2px">'
+                       f'{esc(why)}</div></div>')
+            elif sug:
+                adv = (f'<div class="muted" style="font-size:12px;margin-top:4px">'
+                       f'可改平台自算（{esc(sug)}）：{esc(why)}</div>')
+            else:
+                adv = (f'<div class="muted" style="font-size:12px;margin-top:4px">'
+                       f'平台替不了：{esc(why)}</div>')
         if is_admin(me) and r.status == "active":
             if ex and st not in ("ok", "fail", "skipped"):
                 ops += (f'<form method="post" action="/routines/{r.id}/run-now" style="display:inline">'
@@ -8307,7 +8497,7 @@ def routines_dashboard(request: Request, db: Session = Depends(get_db)):
             f'<td class="muted" style="font-size:12px">{esc(dur)}</td>'
             f'<td style="font-size:13px">{esc(result) or "—"}</td>'
             f'<td class="muted" style="font-size:12px">{d_done}/{d_need}</td>'
-            f'<td>{ops}</td></tr>'
+            f'<td>{ops}{adv}</td></tr>'
         )
     if not rows:
         body_rows = '<tr><td colspan="7" class="muted">还没有例程。</td></tr>'
@@ -8343,6 +8533,8 @@ def routines_dashboard(request: Request, db: Session = Depends(get_db)):
         f'<th>结果</th><th>近7天</th><th>操作</th></tr>{body_rows}</table></div>'
         f'<p class="muted">说明：「立即跑」只在平台自算的例程上出现，点了会真的再跑一次并回填；'
         f'「催办」只写平台内提醒与流水，<b>不会替你发飞书</b>——平台没有你外部的推送凭据。</p>'
+        + _selfcompute_panel(rows, is_admin(me))
+        + f'<p class="muted">行情源出网探针：{_egress_text()}</p>'
         f'<p><a class="btn btn-ghost btn-sm" href="/routines">← 回例程列表</a></p>'
     )
     return HTMLResponse(render("例程看板", body, me, active="/routines", unread=unread_count(db, me)))
@@ -8373,6 +8565,34 @@ async def routine_run_now(rid: int, request: Request, db: Session = Depends(get_
     asyncio.create_task(_exec_routine_async(r.id))
     return RedirectResponse(url="/routines/dashboard?ok=" + url_quote(f"「{r.name}」已开始跑，几秒后刷新本页看结果"),
                             status_code=303)
+
+
+@app.post("/routines/{rid}/selfcompute")
+def routine_selfcompute(rid: int, request: Request, db: Session = Depends(get_db)):
+    """v3.56：把一条等外部回填的例程改成平台自算。
+    只认平台真有代码的几类（抓日线 / 闸门 / 行情新鲜度）；替不了的一律拒绝并说清原因。"""
+    me = get_user_optional(request, db)
+    if not is_admin(me):
+        return RedirectResponse("/login", status_code=303)
+    r = db.query(Routine).filter(Routine.id == rid).first()
+    if not r:
+        return RedirectResponse("/routines/dashboard?err=例程不存在", status_code=303)
+    if (r.executor or "").strip():
+        return RedirectResponse(
+            url="/routines/dashboard?ok=" + url_quote(f"「{r.name}」已经是平台自算（{r.executor}），不用改"),
+            status_code=303)
+    sug, why = suggest_selfcompute(r)
+    if not sug:
+        return RedirectResponse(
+            url="/routines/dashboard?err=" + url_quote(f"平台替不了「{r.name}」：{why}"), status_code=303)
+    r.executor = sug
+    log_message(db, "例程自算", f"「{r.name}」由 {me.username} 改成平台自算（{sug}）：{why}", me)
+    audit(db, me, "例程改自算", "routine", rid, f"{r.name} → {sug}", request)
+    db.commit()
+    return RedirectResponse(
+        url="/routines/dashboard?ok=" + url_quote(
+            f"「{r.name}」已改成平台自算（{sug}）。下次到点平台自己跑；想马上试就点「立即跑」"),
+        status_code=303)
 
 
 @app.post("/routines/{rid}/nudge")
