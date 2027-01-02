@@ -824,6 +824,20 @@ def main():
     r = anon.get("/routines/dashboard")
     check("匿名看板跳登录", r.status_code == 303, r.status_code)
 
+    # ---------- v3.54 执行员默认豆包 + 绑了没配密钥的岗位标红 ----------
+    print("[18f] 岗位绑定诊断")
+    r = admin.get("/admin/providers")
+    check("绑定表标红「绑了但没配密钥」", "还没有可用密钥" in r.text)
+    check("绑定表有一键清理入口", "/admin/agents/unbind-unconfigured" in r.text)
+    check("新库执行员默认豆包", '<option value="doubao" selected>' in r.text)
+    r = admin.post("/admin/agents/unbind-unconfigured")
+    check("一键解绑返回 303", r.status_code == 303 and "ok=" in r.headers.get("location", ""), r.status_code)
+    r2 = admin.post("/admin/agents/unbind-unconfigured")
+    check("再点一次是 0 条（幂等、不误伤）", "%E4%B8%8D%E7%94%A8%E6%94%B9" in r2.headers.get("location", ""),
+          r2.headers.get("location", "")[:40])
+    r3 = admin.get("/admin/providers")
+    check("解绑后显示走主备池", "按主备顺序自动选" in r3.text)
+
     # ---------- 清理 ----------
     print("[19] 清理与退出")
     r = admin.post(f"/tasks/{task_id}/delete")

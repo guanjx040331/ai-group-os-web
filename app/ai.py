@@ -202,7 +202,7 @@ ROLE_DEFAULT_PROVIDER = {
     "product_manager": "kimi",
     "architect": "deepseek",
     "developer": "deepseek",
-    "executor": "glm",
+    "executor": "doubao",        # v3.54：执行员改绑豆包 —— GLM 免费档 429 太频繁
     "tester": "doubao",
     "finance": "doubao",
 }

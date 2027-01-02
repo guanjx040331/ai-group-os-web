@@ -49,7 +49,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ai as ai_engine
 
 # --------------------------------------------------------------------------- 配置
-APP_VERSION = "v3.53"
+APP_VERSION = "v3.54"
 
 # ---- 派发并发上限：防"点十下发四十次调用"把预算烧穿 ----
 # 同时最多跑几个任务；多出来的排队等前面跑完（不是拒绝，也不是静默丢弃）
@@ -6488,11 +6488,21 @@ async def admin_providers(request: Request, db: Session = Depends(get_db)):
         for k, v in ai_engine.SPECS.items():
             sel += f'<option value="{k}"{" selected" if cur == k else ""}>{esc(v["display"])}</option>'
         sel += "</select>"
+        # v3.54：绑了但没配 Key = 派单时直接失败。以前页面看不出来，现在标红说清楚。
+        if cur and not ai_engine.configured(cur):
+            warn = (f'<div style="color:#e74c3c;font-size:12px;margin-top:4px">'
+                    f'⚠️ 绑的「{esc(ai_engine.SPECS.get(cur, {}).get("display", cur))}」还没有可用密钥，'
+                    f'派单到这步会失败；去上面那张表给这家填 Key，或先改成「未绑定」走主备池</div>')
+        elif not cur:
+            warn = ('<div class="muted" style="font-size:12px;margin-top:4px">'
+                    '未绑定 → 按主备顺序自动选（豆包优先，GLM 兜底）</div>')
+        else:
+            warn = f'<div class="muted" style="font-size:12px;margin-top:4px">✅ {esc(cur)} 已配置</div>'
         bind_rows += f"""
         <tr>
           <td><strong>{esc(a.name)}</strong><br><span class="muted">{esc(a.role)}</span></td>
           <td><form method="post" action="/admin/agents/{a.id}/provider" style="display:flex;gap:8px;align-items:center">
-              {sel}<button class="btn btn-sm" style="background:#3498db">保存</button></form></td>
+              {sel}<button class="btn btn-sm" style="background:#3498db">保存</button></form>{warn}</td>
         </tr>
         """
     bound = "，".join(
@@ -6506,7 +6516,11 @@ async def admin_providers(request: Request, db: Session = Depends(get_db)):
     <p class="muted">并发上限：<b>{AI_MAX_CONCURRENT_TASKS}</b> 个任务同时执行（变量 <code>AI_MAX_CONCURRENT_TASKS</code> 可改）；
       此刻运行中 <b>{len(PIPELINE_RUNNING)}</b>，排队 <b>{len(PIPELINE_WAITING)}</b>。一行 6 步，按顺序串行调用。</p>
     <h3 style="margin:16px 0 8px;color:#2c3e50">员工 → 引擎绑定</h3>
-    <p class="muted">哪一步用哪家，在这里改。改完保存即生效（只影响之后派发的任务）。</p>
+    <p class="muted">哪一步用哪家，在这里改。改完保存即生效（只影响之后派发的任务）。
+      标红的岗位是「绑了一个还没配密钥的引擎」，派单到那步必失败。</p>
+    <form method="post" action="/admin/agents/unbind-unconfigured" style="margin:0 0 10px">
+      <button class="btn btn-ghost btn-sm">🧹 把标红的岗位一键改成未绑定（走主备池）</button>
+    </form>
     <table class="table"><thead><tr><th>员工</th><th>使用引擎</th></tr></thead><tbody>{bind_rows}</tbody></table>
     <table class="table">
       <thead><tr><th>引擎</th><th>密钥</th><th>模型</th><th>接口</th><th>操作</th></tr></thead>
@@ -7239,6 +7253,27 @@ async def ai_radar_delete(cid: int, request: Request, db: Session = Depends(get_
     log_message(db, "AI 雷达", f"删除候选「{name}」。", me)
     db.commit()
     return RedirectResponse(url=f"/admin/ai-radar?ok={url_quote('已删除候选：' + name)}", status_code=303)
+
+
+@app.post("/admin/agents/unbind-unconfigured")
+async def admin_agents_unbind_unconfigured(request: Request, db: Session = Depends(get_db)):
+    """v3.54：把「绑了一个没配密钥的引擎」的岗位一键改成未绑定，改走主备池。
+    只动这一类，已配置的绑定一个都不碰；幂等，点两次第二次是 0 条。"""
+    me, gate = admin_gate(request, db)
+    if gate:
+        return gate
+    changed = []
+    for a in db.query(Agent).order_by(Agent.id).all():
+        cur = (a.provider or "").strip()
+        if cur and not ai_engine.configured(cur):
+            a.provider = None
+            changed.append(a.name)
+    if changed:
+        log_message(db, "引擎绑定", "以下岗位绑的引擎没有密钥，已改为未绑定（走主备池）：" + "、".join(changed), me)
+        audit(db, me, "清理未配置绑定", "agent", None, "、".join(changed)[:200], request)
+        db.commit()
+    tip = ("已把 " + "、".join(changed) + " 改为未绑定，改走主备池") if changed else "没有「绑了但没配密钥」的岗位，不用改"
+    return RedirectResponse(url="/admin/providers?ok=" + url_quote(tip), status_code=303)
 
 
 @app.post("/admin/providers/{name}/key")
