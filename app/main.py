@@ -49,7 +49,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ai as ai_engine
 
 # --------------------------------------------------------------------------- 配置
-APP_VERSION = "v3.46"
+APP_VERSION = "v3.47"
 
 # ---- 派发并发上限：防"点十下发四十次调用"把预算烧穿 ----
 # 同时最多跑几个任务；多出来的排队等前面跑完（不是拒绝，也不是静默丢弃）
@@ -412,6 +412,55 @@ class ProjectDoc(Base):
     ext = Column(String, default="")
     size = Column(Integer, default=0)
     excerpt = Column(Text, default="")          # 正文或摘要
+    created_at = Column(DateTime, default=datetime.now)
+
+
+class AIProvider(Base):
+    """v3.47：平台自主接入的引擎。
+    密钥在这里是**密文**（Fernet，密钥由 JWT_SECRET 派生），页面只显示末 4 位、不回显明文。
+    为什么破例入库：环境变量只能事先在 Railway 手工配，做不到「平台自己接一家」。
+    """
+    __tablename__ = "ai_providers"
+    id = Column(Integer, primary_key=True, index=True)
+    name = Column(String, unique=True, index=True)      # engine key，如 cursor
+    display = Column(String, default="")
+    base_url = Column(String, default="")
+    model = Column(String, default="")
+    key_enc = Column(Text, default="")
+    key_tail = Column(String, default="")
+    strengths = Column(String, default="")
+    enabled = Column(Boolean, default=True)
+    source = Column(String, default="radar")            # radar / manual
+    notes = Column(Text, default="")
+    created_at = Column(DateTime, default=datetime.now)
+    verified_at = Column(DateTime, nullable=True)
+    last_error = Column(Text, default="")
+
+
+class AIDiscovery(Base):
+    """v3.47：AI 雷达里的候选。状态机：待评估 → 已评估 → 已接入 / 已拒绝。"""
+    __tablename__ = "ai_discovery"
+    id = Column(Integer, primary_key=True, index=True)
+    name = Column(String, default="")
+    vendor = Column(String, default="")
+    doc_url = Column(String, default="")
+    doc_title = Column(String, default="")
+    parsed = Column(Text, default="")                   # 文档解析出来的 JSON
+    status = Column(String, default="待评估")
+    notes = Column(Text, default="")
+    provider_name = Column(String, default="")
+    created_at = Column(DateTime, default=datetime.now)
+    updated_at = Column(DateTime, default=datetime.now)
+
+
+class AIIntegrationLog(Base):
+    """v3.47：接入每一步都留痕，失败原因不许丢。"""
+    __tablename__ = "ai_integration_logs"
+    id = Column(Integer, primary_key=True, index=True)
+    discovery_id = Column(Integer, index=True)
+    step = Column(String, default="")
+    status = Column(String, default="")
+    detail = Column(Text, default="")
     created_at = Column(DateTime, default=datetime.now)
 
 
@@ -995,6 +1044,7 @@ def render(title: str, body: str, user: Optional[User] = None, notice: str = "",
         if is_admin(user):
             items.append(("/admin/providers", "引擎密钥"))
             items.append(("/admin/engines", "引擎画像"))
+            items.append(("/admin/ai-radar", "AI 雷达"))
             items.append(("/admin/users", "用户"))
             items.append(("/admin/audit", "操作日志"))
         nav = ""
@@ -1618,6 +1668,7 @@ async def timeout_loop():
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     init_db()
+    _load_dynamic_engines()   # v3.47：把平台内登记的引擎装回内存（重启后仍然可用）
     _heal_once()          # v3.26：重启后先把上次留下的半截任务收干净
     sweeper = None
     if TIMEOUT_TASK_MIN >= 0 or TIMEOUT_SUB_MIN >= 0:
@@ -6386,6 +6437,498 @@ async def admin_test_provider(name: str, request: Request, db: Session = Depends
         log_message(db, "AI 测试", f"管理员「{me.username}」测试 {name}：失败 {e}", me)
         db.commit()
         return RedirectResponse(url="/admin/providers?err=" + url_quote(str(e)[:160]), status_code=303)
+
+
+# --------------------------------------------------------------------------- v3.47 自主接入
+RADAR_HELP = """
+<div class="card" style="border-left:4px solid #6366f1">
+  <h3>平台自主接入 AI：能做到哪一步</h3>
+  <p class="muted">这一版接的是「<b>OpenAI 兼容协议</b>」的服务——市面上绝大多数新 AI（Cursor、Replit、
+  各类中转网关、自建 Ollama、公司内网）都按这个协议给接口，所以不用为每家写一个适配器。</p>
+  <table class="table" style="margin-top:6px">
+    <tr><th style="width:38%">能做到</th><th>怎么做的</th></tr>
+    <tr><td>登记候选（名称 / 厂商 / 文档地址）</td><td>AI 雷达台账，状态机 待评估 → 已评估 → 已接入 / 已拒绝</td></tr>
+    <tr><td>读官方文档、抽出接入参数</td><td>平台抓文档正文 → 用你已配的引擎抽成结构化 JSON（认证方式 / base_url / 模型名 / 是否兼容）</td></tr>
+    <tr><td>填 Key 就生效，不用重启</td><td>密钥加密入库 → 运行时注册进引擎表，主备池立刻能看到</td></tr>
+    <tr><td>真调用验证</td><td>发一条真请求：通 → 记 verified_at；401/404/超时 → 原话写进 last_error</td></tr>
+    <tr><td>绑定岗位、纳入主备</td><td>接入时可直接把它设成某个岗位的主选引擎</td></tr>
+    <tr><td>停用 / 删除</td><td>停用即从主备池摘掉；删除连密钥一起清</td></tr>
+  </table>
+  <h3 style="margin-top:14px">做不到的（不假装有）</h3>
+  <table class="table">
+    <tr><td style="width:38%">自动发现新 AI（RSS / Hacker News 每日扫）</td>
+        <td class="muted">平台没有搜索/资讯源，抓别人站点也不稳。现在是<b>你给名字和文档地址</b>，平台负责后面的活。</td></tr>
+    <tr><td>生成 Python 适配器文件写进 app/ai_engines/</td>
+        <td class="muted">容器文件系统重启即丢，写了等于没写；且生产链内不允许自动改代码。改为「数据驱动注册」。</td></tr>
+    <tr><td>OAuth / 需要浏览器授权的厂商</td>
+        <td class="muted">只支持 API Key（Bearer）。要 OAuth 的先去厂商后台换一个 Key。</td></tr>
+    <tr><td>自动申请免费额度</td>
+        <td class="muted">申请要过人家的注册和验证码，平台替不了。</td></tr>
+  </table>
+</div>
+"""
+
+
+def _fernet():
+    """用 JWT_SECRET 派生加密密钥。换过 JWT_SECRET，旧密文就解不开了 —— 这是有意的。"""
+    import base64
+    import hashlib
+    from cryptography.fernet import Fernet
+    raw = (os.getenv("JWT_SECRET") or "").strip()
+    if not raw:
+        raise ValueError("没有 JWT_SECRET，无法加密保存密钥")
+    return Fernet(base64.urlsafe_b64encode(hashlib.sha256(("aigos-key:" + raw).encode()).digest()))
+
+
+def enc_secret(plain: str) -> str:
+    return _fernet().encrypt((plain or "").encode()).decode()
+
+
+def dec_secret(token: str) -> str:
+    if not (token or "").strip():
+        return ""
+    try:
+        return _fernet().decrypt((token or "").encode()).decode()
+    except Exception:
+        raise ValueError("密钥解不开（JWT_SECRET 可能换过），请重新登记这一家的密钥")
+
+
+def _load_dynamic_engines() -> int:
+    """启动时把库里启用的引擎注册进 ai 模块；一条解不开就跳过并留痕，不让整个服务起不来。"""
+    db = SessionLocal()
+    n, bad = 0, []
+    try:
+        for row in db.query(AIProvider).filter(AIProvider.enabled == True).all():   # noqa: E712
+            try:
+                key = dec_secret(row.key_enc)
+                ai_engine.register_dynamic(row.name, {
+                    "display": row.display, "base": row.base_url,
+                    "model": row.model, "strengths": row.strengths}, key=key)
+                n += 1
+            except Exception as e:
+                bad.append(f"{row.name}：{e}")
+                row.last_error = f"载入失败：{e}"[:400]
+        if bad:
+            db.commit()
+    finally:
+        db.close()
+    if n:
+        print(f"🔌 平台内登记的引擎已载入 {n} 家")
+    for b in bad:
+        print(f"⚠️  引擎载入失败 {b}")
+    return n
+
+
+def _radar_log(db: Session, discovery_id, step: str, status: str, detail: str = ""):
+    db.add(AIIntegrationLog(discovery_id=discovery_id, step=step, status=status,
+                            detail=(detail or "")[:2000]))
+
+
+async def _fetch_doc_text(url: str, limit: int = 14000) -> tuple:
+    """抓官方文档正文。只许公网 http(s)，跟 SSRF 守卫同一套判据；返回 (标题, 正文)。"""
+    bad = _http_url_safe(url)
+    if bad:
+        raise ValueError(f"文档地址不安全：{bad}")
+    import httpx
+    async with httpx.AsyncClient(timeout=25, follow_redirects=True) as c:
+        r = await c.get(url, headers={"User-Agent": "Mozilla/5.0 (compatible; AIGroupOS/3.47)"})
+        bad2 = _http_url_safe(str(r.url))
+        if bad2:                       # 防「公网地址 302 到内网」
+            raise ValueError(f"跳转后地址不安全：{bad2}")
+    if r.status_code >= 400:
+        raise ValueError(f"抓取返回 HTTP {r.status_code}")
+    ctype = (r.headers.get("content-type") or "").lower()
+    text = r.text or ""
+    title = ""
+    if "html" in ctype or text.lstrip().startswith("<"):
+        m = re.search(r"<title[^>]*>(.*?)</title>", text, re.S | re.I)
+        title = re.sub(r"\s+", " ", m.group(1)).strip()[:120] if m else ""
+        text = re.sub(r"(?is)<(script|style|noscript)[^>]*>.*?</\1>", " ", text)
+        text = re.sub(r"(?s)<[^>]+>", " ", text)
+        text = re.sub(r"&nbsp;|&amp;|&lt;|&gt;|&quot;", " ", text)
+    text = re.sub(r"[ \t\r\f\v]+", " ", text)
+    text = re.sub(r"\n\s*\n+", "\n\n", text).strip()
+    return title, text[:limit]
+
+
+def _parse_json_block(text: str) -> dict:
+    """模型爱在 JSON 外面套一段话，这里把它抠出来。"""
+    raw = (text or "").strip()
+    m = re.search(r"\{[\s\S]*\}", raw)
+    if not m:
+        raise ValueError("返回里没有 JSON")
+    try:
+        out = json.loads(m.group(0))
+    except ValueError as e:
+        raise ValueError(f"JSON 解析失败：{e}")
+    if not isinstance(out, dict):
+        raise ValueError("返回的不是对象")
+    return out
+
+
+@app.get("/admin/ai-radar", response_class=HTMLResponse)
+async def admin_ai_radar(request: Request, db: Session = Depends(get_db)):
+    me, gate = admin_gate(request, db)
+    if gate:
+        return gate
+
+    # ---- 候选表
+    cand_rows = ""
+    for c in db.query(AIDiscovery).order_by(AIDiscovery.id.desc()).limit(50).all():
+        try:
+            parsed = json.loads(c.parsed or "{}")
+        except ValueError:
+            parsed = {}
+        stat_badge = {"待评估": "#e67e22", "已评估": "#3498db",
+                      "已接入": "#27ae60", "已拒绝": "#95a5a6"}.get(c.status, "#7f8c8d")
+        pv = ""
+        if parsed:
+            pv = (f'<div class="muted" style="font-size:12px;margin-top:6px">'
+                  f'解析结果：base_url {esc(parsed.get("base_url") or "-")}'
+                  f' · 模型 {esc(parsed.get("model") or "-")}'
+                  f' · 兼容 {esc(str(parsed.get("openai_compatible")))}'
+                  f' · 认证 {esc(parsed.get("auth") or "-")}</div>')
+        prefill = {
+            "engine_name": re.sub(r"[^a-z0-9_]", "", (c.name or "").lower().replace(" ", "_"))[:30],
+            "display": c.name or "",
+            "base": parsed.get("base_url") or "",
+            "model": parsed.get("model") or "",
+        }
+        form = ""
+        if c.status != "已接入":
+            form = (f'<details style="margin-top:8px"><summary style="cursor:pointer">接入这一家</summary>'
+                    f'<form method="post" action="/admin/ai-radar/{c.id}/integrate" style="margin-top:8px">'
+                    f'<p class="muted" style="font-size:12px">只支持 OpenAI 兼容端点：接口地址填到 /v1 为止'
+                    f'（脚本会自动拼 /chat/completions）。</p>'
+                    f'<p><label>引擎名（小写英文，主备池里显示这个名字）<br>'
+                    f'<input name="engine_name" style="width:100%" value="{esc(prefill["engine_name"])}" '
+                    f'placeholder="cursor"></label></p>'
+                    f'<p><label>显示名<br><input name="display" style="width:100%" '
+                    f'value="{esc(prefill["display"])}" placeholder="Cursor"></label></p>'
+                    f'<p><label>接口地址<br><input name="base_url" style="width:100%" '
+                    f'value="{esc(prefill["base"])}" placeholder="https://api.cursor.com/v1"></label></p>'
+                    f'<p><label>模型名<br><input name="model" style="width:100%" '
+                    f'value="{esc(prefill["model"])}" placeholder="cursor-fast"></label></p>'
+                    f'<p><label>API Key（加密入库，页面不会回显）<br>'
+                    f'<input name="api_key" style="width:100%" placeholder="sk-..."></label></p>'
+                    f'<p><label>擅长什么（选填）<br><input name="strengths" style="width:100%" '
+                    f'placeholder="代码生成、Agent 执行"></label></p>'
+                    f'<p><label>接入后直接设成哪个岗位的主选（选填）<br>'
+                    f'<select name="bind_role" style="width:100%"><option value="">不绑定</option>'
+                    + "".join(f'<option value="{esc(a.role)}">{esc(a.name)}</option>'
+                              for a in db.query(Agent).order_by(Agent.id).all())
+                    + f'</select></label></p>'
+                    f'<button class="btn" type="submit">加密保存并接入</button></form></details>')
+        ops = (f'<form method="post" action="/admin/ai-radar/{c.id}/parse" style="display:inline">'
+               f'<button class="btn btn-sm" style="background:#3498db">读文档解析</button></form> ')
+        if c.provider_name:
+            ops += (f'<form method="post" action="/admin/ai-radar/{c.id}/test" style="display:inline">'
+                    f'<button class="btn btn-sm" style="background:#27ae60">测一次</button></form> ')
+        if c.status != "已拒绝":
+            ops += (f'<form method="post" action="/admin/ai-radar/{c.id}/reject" style="display:inline">'
+                    f'<button class="btn btn-sm btn-ghost">拒绝</button></form> ')
+        ops += (f'<form method="post" action="/admin/ai-radar/{c.id}/delete" style="display:inline" '
+                f'onsubmit="return confirm(\'删掉这条候选？已接入的引擎不会跟着删。\')">'
+                f'<button class="btn btn-sm btn-ghost">删除</button></form>')
+        cand_rows += (f'<tr><td><b>{esc(c.name)}</b><br><span class="muted">{esc(c.vendor or "-")}</span></td>'
+                      f'<td><span class="badge" style="background:{stat_badge}">{esc(c.status)}</span>'
+                      f'{pv}'
+                      f'{"<div class=muted style=font-size:12px>" + esc((c.notes or "")[:80]) + "</div>" if c.notes else ""}'
+                      f'<div class="muted" style="font-size:12px;word-break:break-all">'
+                      f'{esc(c.doc_url or "（没填文档地址）")}</div>{form}</td>'
+                      f'<td style="white-space:nowrap">{ops}</td></tr>')
+    cand_box = ('<div class="card"><h3>AI 雷达 · 候选</h3>'
+                + (f'<table class="table"><thead><tr><th style="width:22%">AI</th>'
+                   f'<th>状态 / 解析 / 接入</th><th style="width:24%">操作</th></tr></thead>'
+                   f'<tbody>{cand_rows}</tbody></table>'
+                   if cand_rows else '<p class="muted">还没有候选。上面填一个名字和文档地址，它就会出现在这里。</p>')
+                + '</div>')
+
+    # ---- 已接入表
+    prov_rows = ""
+    for row in db.query(AIProvider).order_by(AIProvider.id.desc()).all():
+        live = row.name in ai_engine.SPECS
+        ok = ai_engine.configured(row.name) if live else False
+        badge = ('<span class="badge" style="background:#27ae60">在池中</span>' if ok
+                 else '<span class="badge" style="background:#e67e22">未生效</span>')
+        ver = row.verified_at.strftime("%m-%d %H:%M") if row.verified_at else "还没测过"
+        prov_rows += (f'<tr><td><b>{esc(row.display or row.name)}</b><br>'
+                      f'<span class="muted">{esc(row.name)}</span></td>'
+                      f'<td><span class="muted" style="word-break:break-all">{esc(row.base_url)}</span><br>'
+                      f'<span class="muted">模型 {esc(row.model)}</span></td>'
+                      f'<td>{badge}<br><span class="muted">密钥尾号 {esc(row.key_tail or "-")}</span></td>'
+                      f'<td><span class="muted">验证 {esc(ver)}</span>'
+                      f'{("<br><span style=color:#c0392b;font-size:12px>" + esc(row.last_error[:100]) + "</span>") if row.last_error else ""}'
+                      f'</td>'
+                      f'<td style="white-space:nowrap">'
+                      f'<form method="post" action="/admin/ai-providers/{row.id}/toggle" style="display:inline">'
+                      f'<button class="btn btn-sm btn-ghost">{"停用" if row.enabled else "启用"}</button></form> '
+                      f'<form method="post" action="/admin/ai-providers/{row.id}/delete" style="display:inline" '
+                      f'onsubmit="return confirm(\'删除这家引擎？密钥会一起清掉。\')">'
+                      f'<button class="btn btn-sm btn-ghost">删除</button></form>'
+                      f'</td></tr>')
+    prov_box = ('<div class="card"><h3>平台内已接入（' + str(db.query(AIProvider).count()) + '）</h3>'
+                + (f'<table class="table"><thead><tr><th>引擎</th><th>接口 / 模型</th>'
+                   f'<th>状态</th><th>验证</th><th>操作</th></tr></thead><tbody>{prov_rows}</tbody></table>'
+                   if prov_rows else
+                   '<p class="muted">还没有自主接入的引擎。已接入的会和内置引擎一起进主备池，'
+                   '排在所有内置引擎之后（不影响现有顺序）。</p>')
+                + '</div>')
+
+    # ---- 日志
+    logs = db.query(AIIntegrationLog).order_by(AIIntegrationLog.id.desc()).limit(20).all()
+    log_rows = "".join(
+        f'<tr><td class="muted">{esc(l.created_at.strftime("%m-%d %H:%M") if l.created_at else "")}</td>'
+        f'<td>{esc(l.step)}</td>'
+        f'<td><span class="muted">{esc(l.status)}</span></td>'
+        f'<td class="muted" style="word-break:break-word">{esc((l.detail or "")[:220])}</td></tr>'
+        for l in logs)
+    log_box = ('<div class="card"><h3>接入日志（最近 20 条）</h3>'
+               + (f'<table class="table"><thead><tr><th style="width:16%">时间</th><th style="width:16%">步骤</th>'
+                  f'<th style="width:12%">结果</th><th>详情</th></tr></thead><tbody>{log_rows}</tbody></table>'
+                  if log_rows else '<p class="muted">还没有记录。</p>')
+               + '</div>')
+
+    add_box = """
+<div class="card"><h3>登记一个候选</h3>
+<p class="muted">名称和文档地址是必填；文档地址填厂商的「API / 开发者文档」页，平台会去抓正文。</p>
+<form method="post" action="/admin/ai-radar/add">
+  <p><label>名称<br><input name="name" style="width:100%" placeholder="Cursor"></label></p>
+  <p><label>厂商（选填）<br><input name="vendor" style="width:100%" placeholder="Anysphere"></label></p>
+  <p><label>文档地址<br><input name="doc_url" style="width:100%" placeholder="https://cursor.com/docs/api"></label></p>
+  <p><label>备注（选填，为什么想接它）<br><input name="notes" style="width:100%" placeholder="听说代码能力强"></label></p>
+  <button class="btn" type="submit">加入雷达</button>
+</form></div>
+"""
+
+    body = (f'<h2>AI 雷达 / 自主接入</h2>'
+            f'<p class="muted">平台自己读文档、自己注册、自己验证；密钥加密入库，页面不回显明文。</p>'
+            f'{RADAR_HELP}{add_box}{cand_box}{prov_box}{log_box}')
+    return HTMLResponse(render("AI 雷达", body, me, notice_from(request), "/admin/ai-radar",
+                               unread=unread_count(db, me)))
+
+
+@app.post("/admin/ai-radar/add")
+async def ai_radar_add(request: Request, db: Session = Depends(get_db)):
+    me, gate = admin_gate(request, db)
+    if gate:
+        return gate
+    form = await request.form()
+    name = (form.get("name") or "").strip()
+    if not name:
+        return RedirectResponse(url="/admin/ai-radar?err=名称不能为空", status_code=303)
+    c = AIDiscovery(name=name[:60], vendor=(form.get("vendor") or "")[:60],
+                    doc_url=(form.get("doc_url") or "")[:400],
+                    notes=(form.get("notes") or "")[:400], status="待评估")
+    db.add(c)
+    db.flush()
+    _radar_log(db, c.id, "登记候选", "ok", f"{name} / {c.doc_url or '无文档地址'}")
+    log_message(db, "AI 雷达", f"加入候选「{name}」，等待读取文档。", me)
+    audit(db, me, "登记AI候选", "ai_discovery", c.id, name, request)
+    db.commit()
+    return RedirectResponse(url=f"/admin/ai-radar?ok={url_quote('已加入候选：' + name)}", status_code=303)
+
+
+@app.post("/admin/ai-radar/{cid}/parse")
+async def ai_radar_parse(cid: int, request: Request, db: Session = Depends(get_db)):
+    me, gate = admin_gate(request, db)
+    if gate:
+        return gate
+    c = db.query(AIDiscovery).filter(AIDiscovery.id == cid).first()
+    if not c:
+        return RedirectResponse(url="/admin/ai-radar?err=候选不存在", status_code=303)
+    if not (c.doc_url or "").startswith("http"):
+        return RedirectResponse(url="/admin/ai-radar?err=这条候选没有可抓的文档地址", status_code=303)
+    prov, _ = ai_engine.pick("")
+    if not prov:
+        return RedirectResponse(url="/admin/ai-radar?err=平台还没有可用引擎，先在「引擎密钥」里配一家",
+                                status_code=303)
+    try:
+        title, text = await _fetch_doc_text(c.doc_url)
+        c.doc_title = title or c.doc_title
+        prompt = (
+            "下面是一家 AI 服务的官方文档正文。只做一件事：判断它能不能被 OpenAI 兼容协议调用，"
+            "并抽出接入参数。严格只输出一个 JSON 对象，不要别的话，格式：\n"
+            '{"openai_compatible": true/false, "base_url": "以 /v1 结尾的接口根地址", '
+            '"model": "文档里给的默认模型名", "auth": "bearer/api_key/oauth/unknown", '
+            '"models": ["模型1","模型2"], "note": "一句提醒，比如需要海外网络/需要企业认证"}\n'
+            "文档里没写清楚的字段填 null，不要猜。\n\n文档正文：\n" + text)
+        raw = await ai_engine.chat(prov, prompt, "你只输出 JSON，不做解释。")
+        parsed = _parse_json_block(raw)
+        c.parsed = json.dumps(parsed, ensure_ascii=False)
+        c.status = "已评估"
+        c.updated_at = datetime.now()
+        _radar_log(db, c.id, "读文档解析", "ok", json.dumps(parsed, ensure_ascii=False)[:800])
+        log_message(db, "AI 雷达", f"「{c.name}」文档已解析（用 {prov}）：{c.parsed[:160]}", me)
+        audit(db, me, "解析AI文档", "ai_discovery", c.id, c.doc_url, request)
+        db.commit()
+        return RedirectResponse(url=f"/admin/ai-radar?ok={url_quote('解析完成：' + c.name)}", status_code=303)
+    except (ValueError, ai_engine.AIError) as e:
+        c.updated_at = datetime.now()
+        _radar_log(db, c.id, "读文档解析", "failed", str(e)[:800])
+        log_message(db, "AI 雷达", f"「{c.name}」文档解析失败：{str(e)[:160]}", me)
+        db.commit()
+        return RedirectResponse(url=f"/admin/ai-radar?err={url_quote('解析失败：' + str(e)[:150])}",
+                                status_code=303)
+
+
+@app.post("/admin/ai-radar/{cid}/integrate")
+async def ai_radar_integrate(cid: int, request: Request, db: Session = Depends(get_db)):
+    me, gate = admin_gate(request, db)
+    if gate:
+        return gate
+    c = db.query(AIDiscovery).filter(AIDiscovery.id == cid).first()
+    if not c:
+        return RedirectResponse(url="/admin/ai-radar?err=候选不存在", status_code=303)
+    form = await request.form()
+    engine_name = (form.get("engine_name") or "").strip().lower()
+    display = (form.get("display") or c.name or engine_name).strip()
+    base = (form.get("base_url") or "").strip().rstrip("/")
+    model = (form.get("model") or "").strip()
+    api_key = (form.get("api_key") or "").strip()
+    strengths = (form.get("strengths") or "").strip()
+    bind_role = (form.get("bind_role") or "").strip()
+    try:
+        ai_engine.register_dynamic(engine_name, {"display": display, "base": base,
+                                                "model": model, "strengths": strengths}, key=api_key)
+        key_enc, key_tail = "", ""
+        if api_key:
+            key_enc = enc_secret(api_key)
+            key_tail = api_key[-4:]
+        row = db.query(AIProvider).filter(AIProvider.name == engine_name).first()
+        if not row:
+            row = AIProvider(name=engine_name)
+            db.add(row)
+        row.display, row.base_url, row.model = display, base, model
+        row.key_enc, row.key_tail = key_enc, key_tail
+        row.strengths, row.enabled, row.last_error = strengths, True, ""
+        row.source = "radar"
+        c.status, c.provider_name, c.updated_at = "已接入", engine_name, datetime.now()
+        if bind_role:
+            ag = db.query(Agent).filter(Agent.role == bind_role).first()
+            if ag:
+                ag.provider = engine_name
+                log_message(db, "引擎绑定",
+                            f"「{ag.name}」的主选引擎改为 {display}（{engine_name}）。", me)
+        _radar_log(db, c.id, "接入", "ok",
+                   f"{engine_name} → {base} / {model} / 密钥尾号 {key_tail or '无'}"
+                   + (f" / 绑定 {bind_role}" if bind_role else ""))
+        log_message(db, "AI 接入", f"已接入引擎「{display}」（{engine_name}），地址 {base}，模型 {model}。", me)
+        audit(db, me, "接入AI引擎", "ai_provider", row.id, f"{engine_name} {base}", request)
+        db.commit()
+        tip = f"已接入 {display}；下一步点「测一次」验证真能调通"
+        if not api_key:
+            tip += "（没填密钥，不会进主备池）"
+        return RedirectResponse(url=f"/admin/ai-radar?ok={url_quote(tip)}", status_code=303)
+    except (ai_engine.AIError, ValueError) as e:
+        _radar_log(db, c.id, "接入", "failed", str(e)[:800])
+        log_message(db, "AI 接入", f"「{c.name}」接入失败：{str(e)[:160]}", me)
+        db.commit()
+        return RedirectResponse(url=f"/admin/ai-radar?err={url_quote('接入失败：' + str(e)[:150])}",
+                                status_code=303)
+
+
+@app.post("/admin/ai-radar/{cid}/test")
+async def ai_radar_test(cid: int, request: Request, db: Session = Depends(get_db)):
+    me, gate = admin_gate(request, db)
+    if gate:
+        return gate
+    c = db.query(AIDiscovery).filter(AIDiscovery.id == cid).first()
+    name = (c.provider_name if c else "") or ""
+    row = db.query(AIProvider).filter(AIProvider.name == name).first()
+    if not row:
+        return RedirectResponse(url="/admin/ai-radar?err=这条候选还没有接入引擎", status_code=303)
+    try:
+        text = await ai_engine.chat(row.name, "只回四个字：连接正常", "你是连通性测试助手。")
+        row.verified_at, row.last_error = datetime.now(), ""
+        _radar_log(db, c.id, "真调用验证", "ok", f"{row.name} 返回：{text.strip()[:60]}")
+        log_message(db, "AI 测试", f"平台内引擎「{row.display or row.name}」验证通过：{text.strip()[:40]}", me)
+        db.commit()
+        return RedirectResponse(url=f"/admin/ai-radar?ok={url_quote('调通了：' + (row.display or row.name))}",
+                                status_code=303)
+    except ai_engine.AIError as e:
+        row.last_error = str(e)[:400]
+        row.verified_at = datetime.now()
+        _radar_log(db, c.id, "真调用验证", "failed", str(e)[:800])
+        log_message(db, "AI 测试", f"平台内引擎「{row.display or row.name}」验证失败：{str(e)[:140]}", me)
+        db.commit()
+        return RedirectResponse(url=f"/admin/ai-radar?err={url_quote('不通：' + str(e)[:150])}", status_code=303)
+
+
+@app.post("/admin/ai-radar/{cid}/reject")
+async def ai_radar_reject(cid: int, request: Request, db: Session = Depends(get_db)):
+    me, gate = admin_gate(request, db)
+    if gate:
+        return gate
+    c = db.query(AIDiscovery).filter(AIDiscovery.id == cid).first()
+    if not c:
+        return RedirectResponse(url="/admin/ai-radar?err=候选不存在", status_code=303)
+    c.status, c.updated_at = "已拒绝", datetime.now()
+    _radar_log(db, c.id, "拒绝", "ok", "人工标记为不接")
+    db.commit()
+    return RedirectResponse(url=f"/admin/ai-radar?ok={url_quote('已标记拒绝：' + c.name)}", status_code=303)
+
+
+@app.post("/admin/ai-radar/{cid}/delete")
+async def ai_radar_delete(cid: int, request: Request, db: Session = Depends(get_db)):
+    me, gate = admin_gate(request, db)
+    if gate:
+        return gate
+    c = db.query(AIDiscovery).filter(AIDiscovery.id == cid).first()
+    if not c:
+        return RedirectResponse(url="/admin/ai-radar?err=候选不存在", status_code=303)
+    name = c.name
+    db.query(AIIntegrationLog).filter(AIIntegrationLog.discovery_id == cid).delete(synchronize_session=False)
+    db.delete(c)
+    log_message(db, "AI 雷达", f"删除候选「{name}」。", me)
+    db.commit()
+    return RedirectResponse(url=f"/admin/ai-radar?ok={url_quote('已删除候选：' + name)}", status_code=303)
+
+
+@app.post("/admin/ai-providers/{pid}/toggle")
+async def ai_provider_toggle(pid: int, request: Request, db: Session = Depends(get_db)):
+    me, gate = admin_gate(request, db)
+    if gate:
+        return gate
+    row = db.query(AIProvider).filter(AIProvider.id == pid).first()
+    if not row:
+        return RedirectResponse(url="/admin/ai-radar?err=引擎不存在", status_code=303)
+    row.enabled = not bool(row.enabled)
+    if row.enabled:
+        try:
+            ai_engine.register_dynamic(row.name, {"display": row.display, "base": row.base_url,
+                                                "model": row.model, "strengths": row.strengths},
+                                       key=dec_secret(row.key_enc))
+        except Exception as e:
+            row.enabled = False
+            row.last_error = str(e)[:400]
+            db.commit()
+            return RedirectResponse(url=f"/admin/ai-radar?err={url_quote('启用失败：' + str(e)[:140])}",
+                                    status_code=303)
+    else:
+        ai_engine.unregister_dynamic(row.name)
+    log_message(db, "AI 引擎", f"平台内引擎「{row.display or row.name}」已{'启用' if row.enabled else '停用'}。", me)
+    db.commit()
+    return RedirectResponse(url=f"/admin/ai-radar?ok={url_quote((row.display or row.name) + ('已启用' if row.enabled else '已停用，从主备池摘掉'))}",
+                            status_code=303)
+
+
+@app.post("/admin/ai-providers/{pid}/delete")
+async def ai_provider_delete(pid: int, request: Request, db: Session = Depends(get_db)):
+    me, gate = admin_gate(request, db)
+    if gate:
+        return gate
+    row = db.query(AIProvider).filter(AIProvider.id == pid).first()
+    if not row:
+        return RedirectResponse(url="/admin/ai-radar?err=引擎不存在", status_code=303)
+    name, display = row.name, row.display or row.name
+    ai_engine.unregister_dynamic(name)
+    db.query(Agent).filter(Agent.provider == name).update({Agent.provider: None}, synchronize_session=False)
+    db.delete(row)
+    log_message(db, "AI 引擎", f"删除平台内引擎「{display}」（绑过它的岗位已置为未绑定）。", me)
+    audit(db, me, "删除AI引擎", "ai_provider", pid, name, request)
+    db.commit()
+    return RedirectResponse(url=f"/admin/ai-radar?ok={url_quote('已删除引擎：' + display)}", status_code=303)
 
 
 @app.get("/admin/users", response_class=HTMLResponse)

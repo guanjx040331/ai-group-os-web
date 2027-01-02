@@ -663,6 +663,48 @@ def main():
     check("不带 watchlist 的包不会清空已有清单", hz.get("watchlist") == 2, hz.get("watchlist"))
     check("重导后例程仍在（同名覆盖不丢）", "验收抓日线" in admin.get("/routines").text)
 
+    # ---------- v3.47 自主接入（AI 雷达） ----------
+    print("[18b] AI 雷达 / 自主接入")
+    r = admin.get("/admin/ai-radar")
+    check("AI 雷达页 200", r.status_code == 200, r.status_code)
+    check("AI 雷达页写明只支持 OpenAI 兼容", "OpenAI 兼容" in r.text)
+    check("AI 雷达页列出做不到的事（不假装有）", "自动发现新 AI" in r.text and "做不到的" in r.text)
+    r = admin.post("/admin/ai-radar/add", data={"name": "验收厂商", "vendor": "验收",
+                                                "doc_url": "https://example.com/", "notes": "冒烟"})
+    check("登记候选返回 303", r.status_code == 303, r.status_code)
+    r = admin.get("/admin/ai-radar")
+    check("候选出现在雷达里", "验收厂商" in r.text and "待评估" in r.text)
+    r = admin.post("/admin/ai-radar/1/integrate", data={
+        "engine_name": "accvendor", "display": "验收厂商",
+        "base_url": "https://api.example.com/v1", "model": "acc-model",
+        "api_key": "sk-smoke-1234", "strengths": "验收", "bind_role": ""})
+    check("接入返回 303", r.status_code == 303, r.status_code)
+    hz = admin.get("/healthz").json()
+    check("healthz 引擎数 +1（接入即进表）", hz.get("ai_engines") == 18, hz.get("ai_engines"))
+    r = admin.get("/admin/providers")
+    check("引擎密钥页出现新引擎", "验收厂商" in r.text and "平台内登记" in r.text)
+    check("页面不回显明文密钥", "sk-smoke-1234" not in r.text)
+    r = admin.post("/admin/ai-radar/1/integrate", data={
+        "engine_name": "accvendor", "display": "验收厂商",
+        "base_url": "https://api.example.com/v1", "model": "", "api_key": "x"})
+    check("缺模型名被拒（不静默接入）", r.status_code == 303 and "err=" in r.headers.get("location", ""),
+          r.headers.get("location", "")[:40])
+    r = admin.post("/admin/ai-radar/1/integrate", data={
+        "engine_name": "glm", "display": "冒名", "base_url": "https://a.example.com/v1",
+        "model": "m", "api_key": "x"})
+    check("与内置引擎重名被拒", "err=" in r.headers.get("location", ""))
+    r = admin.get("/admin/ai-radar")
+    check("接入日志有记录", "登记候选" in r.text and "接入" in r.text)
+    r = admin.post("/admin/ai-providers/1/toggle")
+    hz = admin.get("/healthz").json()
+    check("停用后引擎数回落", r.status_code == 303 and hz.get("ai_engines") == 17, hz.get("ai_engines"))
+    admin.post("/admin/ai-providers/1/toggle")
+    r = admin.post("/admin/ai-providers/1/delete")
+    hz = admin.get("/healthz").json()
+    check("删除后引擎数与库都清干净", r.status_code == 303 and hz.get("ai_engines") == 17, hz.get("ai_engines"))
+    r = anon.get("/admin/ai-radar")
+    check("匿名访问 AI 雷达跳登录", r.status_code == 303, r.status_code)
+
     # ---------- 清理 ----------
     print("[19] 清理与退出")
     r = admin.post(f"/tasks/{task_id}/delete")

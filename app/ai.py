@@ -9,6 +9,7 @@ AI 引擎适配层（v3.4）
 """
 import asyncio
 import os
+import re
 from typing import Optional
 
 import httpx
@@ -207,6 +208,53 @@ ROLE_DEFAULT_PROVIDER = {
 }
 
 
+# v3.47：运行时注册的引擎（平台自己接进来的，不走环境变量）。
+# 平台跑在容器里，代码文件重启即丢，所以「接入新引擎」不生成 .py、不写文件，
+# 而是注册一条 spec + 一份密钥到内存，全局生效（密钥加密存在库里，见 main.py）。
+RUNTIME_KEYS: dict = {}
+DYNAMIC_ENGINES: set = set()
+
+
+def register_dynamic(name: str, spec_dict: dict, key: str = "") -> dict:
+    """把一家 OpenAI 兼容服务注册成引擎。重名内置引擎直接拒，不静默覆盖。"""
+    name = (name or "").strip().lower()
+    if not re.fullmatch(r"[a-z][a-z0-9_]{1,29}", name):
+        raise AIError("引擎名只能是小写字母开头、字母数字下划线，2-30 位（如 cursor）")
+    if name in SPECS and name not in DYNAMIC_ENGINES:
+        raise AIError(f"「{name}」和内置引擎重名，换一个名字")
+    base = (spec_dict.get("base") or "").strip().rstrip("/")
+    if not base.startswith("http"):
+        raise AIError("接口地址必须是 http(s) 开头（OpenAI 兼容的 /v1 地址）")
+    model = (spec_dict.get("model") or "").strip()
+    if not model:
+        raise AIError("模型名不能为空")
+    SPECS[name] = {
+        "display": (spec_dict.get("display") or name)[:60],
+        "kind": "openai",
+        "base": base,
+        "model": model,
+        "key_env": "",                 # 平台内登记的引擎不吃环境变量
+        "strengths": (spec_dict.get("strengths") or "平台自主接入")[:120],
+        "dynamic": True,
+    }
+    DYNAMIC_ENGINES.add(name)
+    if key:
+        RUNTIME_KEYS[name] = key
+    if name not in FALLBACK_ORDER:
+        FALLBACK_ORDER.append(name)   # 排在所有内置之后：不影响现有主备顺序
+    return SPECS[name]
+
+
+def unregister_dynamic(name: str) -> None:
+    name = (name or "").strip().lower()
+    if name in DYNAMIC_ENGINES:
+        DYNAMIC_ENGINES.discard(name)
+        RUNTIME_KEYS.pop(name, None)
+        SPECS.pop(name, None)
+        while name in FALLBACK_ORDER:
+            FALLBACK_ORDER.remove(name)
+
+
 def spec(name: str) -> dict:
     s = SPECS.get((name or "").lower())
     if not s:
@@ -235,7 +283,9 @@ def model_name(name: str) -> str:
 
 def api_key(name: str) -> str:
     s = spec(name)
-    return (os.getenv(s["key_env"]) or "").strip()
+    env_name = s.get("key_env") or ""
+    env_val = (os.getenv(env_name) or "").strip() if env_name else ""
+    return env_val or RUNTIME_KEYS.get(name, "")
 
 
 def configured(name: str) -> bool:
@@ -286,16 +336,20 @@ def status_of(name: str) -> dict:
         model, base = model_name(name), base_url(name)
     except AIError as e:                  # 自建槽位没填地址/模型时，页面要照常能打开
         model, base = "-", f"（{e}）"
+    dyn = bool(s.get("dynamic"))
     return {
         "name": name,
         "display": s["display"],
         "configured": bool(key) and base.startswith("http"),
-        "key_env": s["key_env"],
-        "key_hint": f"已配置（{len(key)} 字符）" if key else "未配置",
+        "key_env": ("平台内登记" if dyn else s.get("key_env", "")),
+        "key_hint": (f"已登记（{len(key)} 字符，加密存库）" if dyn and key else
+                     ("平台内未登记密钥" if dyn else
+                      (f"已配置（{len(key)} 字符）" if key else "未配置"))),
         "model": model,
         "base": base,
         "strengths": s["strengths"],
         "custom": bool(s.get("custom")),
+        "dynamic": dyn,
         "model_hint": s.get("model_hint", ""),
     }
 
