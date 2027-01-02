@@ -49,7 +49,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ai as ai_engine
 
 # --------------------------------------------------------------------------- 配置
-APP_VERSION = "v3.56"
+APP_VERSION = "v3.57"
 
 # ---- 派发并发上限：防"点十下发四十次调用"把预算烧穿 ----
 # 同时最多跑几个任务；多出来的排队等前面跑完（不是拒绝，也不是静默丢弃）
@@ -8473,7 +8473,26 @@ def routines_dashboard(request: Request, db: Session = Depends(get_db)):
                 ops += (f'<form method="post" action="/routines/{r.id}/nudge" style="display:inline">'
                         f'<button class="btn btn-ghost btn-sm">催办</button></form> ')
         if task:
-            ops += f'<a class="muted" style="font-size:13px" href="/tasks/{task.id}">详情</a>'
+            ops += f'<a class="muted" style="font-size:13px" href="/tasks/{task.id}">详情</a> '
+        # v3.57：关键词判不出来时的手动出口 —— 每条例程都能自己指定执行器 / 改回等外部回填
+        if is_admin(me):
+            opts = ""
+            for val, label in (("", "等外部回填（外面跑完再回填）"),
+                               ("fetch_daily", "fetch_daily · 抓日线并写库"),
+                               ("gate_calc", "gate_calc · 算池等权 20 日闸门"),
+                               ("quote_fresh", "quote_fresh · 查行情新鲜度")):
+                opts += (f'<option value="{val}"'
+                         f'{" selected" if (r.executor or "") == val else ""}>{esc(label)}</option>')
+            ops += (
+                f'<details style="display:inline-block;margin-left:6px">'
+                f'<summary style="cursor:pointer;font-size:12px;color:#2c3e50">指定执行器</summary>'
+                f'<form method="post" action="/routines/{r.id}/executor" style="margin-top:4px">'
+                f'<select name="executor" style="padding:6px;border-radius:8px;border:1px solid #ddd">'
+                f'{opts}</select> '
+                f'<button class="btn btn-sm" style="background:#3498db">保存</button></form>'
+                f'<div class="muted" style="font-size:12px;max-width:220px">'
+                f'手动指定优先于上面的自动判定；选「等外部回填」就是改回去。</div>'
+                f'</details>')
 
         # 近 7 天：该跑几天、真完成几天
         d_need = d_done = 0
@@ -8593,6 +8612,40 @@ def routine_selfcompute(rid: int, request: Request, db: Session = Depends(get_db
         url="/routines/dashboard?ok=" + url_quote(
             f"「{r.name}」已改成平台自算（{sug}）。下次到点平台自己跑；想马上试就点「立即跑」"),
         status_code=303)
+
+
+ROUTINE_EXECUTORS = ("", "fetch_daily", "gate_calc", "quote_fresh")
+
+
+@app.post("/routines/{rid}/executor")
+async def routine_set_executor(rid: int, request: Request, db: Session = Depends(get_db)):
+    """v3.57：手动指定执行器（或改回等外部回填）。
+    为什么要有这个：自动判定是按名字+清单文字猜的，猜不中时不能让你无路可走。"""
+    me = get_user_optional(request, db)
+    if not is_admin(me):
+        return RedirectResponse("/login", status_code=303)
+    r = db.query(Routine).filter(Routine.id == rid).first()
+    if not r:
+        return RedirectResponse("/routines/dashboard?err=例程不存在", status_code=303)
+    form = await request.form()
+    want = (form.get("executor") or "").strip()
+    if want not in ROUTINE_EXECUTORS:
+        return RedirectResponse(
+            url="/routines/dashboard?err=" + url_quote(f"没有这个执行器：{want or '（空）'}"),
+            status_code=303)
+    before = (r.executor or "").strip()
+    if before == want:
+        return RedirectResponse(
+            url="/routines/dashboard?ok=" + url_quote(f"「{r.name}」本来就是「{want or '等外部回填'}」，没改"),
+            status_code=303)
+    r.executor = want or None
+    log_message(db, "例程自算",
+                f"「{r.name}」执行器由 {me.username} 手动改为「{want or '等外部回填'}」（原：{before or '等外部回填'}）", me)
+    audit(db, me, "例程改执行器", "routine", rid, f"{before or '外部'} → {want or '外部'}", request)
+    db.commit()
+    tip = (f"「{r.name}」改为平台自算（{want}），下次到点平台自己跑" if want else
+           f"「{r.name}」改回等外部回填")
+    return RedirectResponse(url="/routines/dashboard?ok=" + url_quote(tip), status_code=303)
 
 
 @app.post("/routines/{rid}/nudge")

@@ -898,6 +898,39 @@ def main():
             break
     check("无行情时立刻跑如实报缺（不假装通过）", saw == "从没抓过行情", saw)
 
+    # ---------- v3.57 手动指定执行器（判定猜不中时的出口） ----------
+    print("[18i] 手动指定执行器")
+    d = admin.get("/routines/dashboard").text
+    check("每条例程都有「指定执行器」入口", "指定执行器" in d)
+    ids = re.findall(r'/routines/(\d+)/executor', d)
+    check("执行器表单个数 ≥ 例程数", len(ids) >= len(re.findall(r'/routines/(\d+)/toggle',
+                                                          admin.get("/routines").text)))
+    rid_x = int(ids[0]) if ids else 0
+    r = admin.post(f"/routines/{rid_x}/executor", data={"executor": "no_such"}, follow_redirects=False)
+    check("无效执行器被挡", "err=" in r.headers.get("location", ""), r.status_code)
+    # 找一个当前是「等外部回填」的例程
+    rows = re.findall(r'/routines/(\d+)/executor', d)
+    target = None
+    for i in rows:
+        t = admin.get("/routines/dashboard").text
+        if f'/routines/{i}/run-now' not in t:
+            target = int(i); break
+    if target:
+        r = admin.post(f"/routines/{target}/executor", data={"executor": "gate_calc"},
+                       follow_redirects=False)
+        check("手动指定 gate_calc 返回 303", r.status_code == 303, r.status_code)
+        check("改完出现在平台自算里", "平台自算 · gate_calc" in admin.get("/routines/dashboard").text)
+        r = admin.post(f"/routines/{target}/executor", data={"executor": "gate_calc"},
+                       follow_redirects=False)
+        check("再存一次是「本来就是」，不重复写", "%E6%9C%AC%E6%9D%A5%E5%B0%B1%E6%98%AF" in
+              r.headers.get("location", ""), r.headers.get("location", "")[:60])
+        r = admin.post(f"/routines/{target}/executor", data={"executor": ""}, follow_redirects=False)
+        check("选空 = 改回等外部回填", r.status_code == 303, r.status_code)
+        t = admin.get("/routines/dashboard").text
+        k = t.find(f'/routines/{target}/executor')
+        win = t[max(0, k - 900):k]
+        check("改回后这一条不再是平台自算", "平台自算 · " not in win, win[-120:])
+
     # ---------- 清理 ----------
     print("[19] 清理与退出")
     r = admin.post(f"/tasks/{task_id}/delete")
