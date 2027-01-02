@@ -49,7 +49,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ai as ai_engine
 
 # --------------------------------------------------------------------------- 配置
-APP_VERSION = "v3.52"
+APP_VERSION = "v3.53"
 
 # ---- 派发并发上限：防"点十下发四十次调用"把预算烧穿 ----
 # 同时最多跑几个任务；多出来的排队等前面跑完（不是拒绝，也不是静默丢弃）
@@ -8085,6 +8085,7 @@ async def import_project(request: Request, db: Session = Depends(get_db)):
 
 
 # --------------------------------------------------------------------------- v3.9 例程页面与回填接口
+_WEEKDAY_CN = {"1": "周一", "2": "周二", "3": "周三", "4": "周四", "5": "周五", "6": "周六", "7": "周日"}
 ROUTINE_STATE_TEXT = {"": "未到点", "pending": "已建单·待回填", "ok": "已回填·通过",
                       "fail": "已回填·失败", "timeout": "超时未回填", "skipped": "今日跳过"}
 ROUTINE_STATE_COLOR = {"": "#95a5a6", "pending": "#f39c12", "ok": "#27ae60",
@@ -8095,6 +8096,173 @@ def _routine_state_today(r: Routine, today: str) -> str:
     if (r.last_run_date or "") != today:
         return ""
     return r.last_status or "pending"
+
+
+@app.get("/routines/dashboard", response_class=HTMLResponse)
+def routines_dashboard(request: Request, db: Session = Depends(get_db)):
+    """v3.53：例程执行器看板 —— 哪些是平台自己在跑的、哪些只是等外面回填，一眼看清。
+    只报能查证的数：耗时一律写清口径（建单→回填的间隔，不是计算耗时）。"""
+    me = get_user_optional(request, db)
+    if not me:
+        return RedirectResponse("/login", status_code=303)
+    now = now_bj()
+    today = now.strftime("%Y-%m-%d")
+    rows = db.query(Routine).order_by(Routine.at_time, Routine.id).all()
+
+    weekdays_today = str(now.isoweekday())
+    stat = {"auto": [0, 0], "ext": [0, 0], "timeout": 0}     # [该跑, 已完成]
+    body_rows, week_rows = "", ""
+    for r in rows:
+        ex = (r.executor or "").strip()
+        kind = "auto" if ex else "ext"
+        due_today = r.status == "active" and weekdays_today in (r.weekdays or "")
+        task = (db.query(Task).filter(Task.routine_id == r.id, Task.run_date == today)
+                .order_by(Task.id.desc()).first())
+        st = _routine_state_today(r, today) if r.status == "active" else "paused"
+        state_text = ROUTINE_STATE_TEXT.get(st, "已暂停")
+        state_color = ROUTINE_STATE_COLOR.get(st, "#95a5a6")
+        if r.status == "active" and (r.weekdays or "") and weekdays_today not in r.weekdays:
+            state_text, state_color = "今日不排（" + _WEEKDAY_CN.get(weekdays_today, "") + "）", "#95a5a6"
+        if due_today:
+            stat[kind][0] += 1
+            if st in ("ok", "fail", "skipped"):
+                stat[kind][1] += 1
+            if st == "timeout":
+                stat["timeout"] += 1
+
+        # 耗时口径：建单 → 回填/完成的间隔
+        dur = "—"
+        if task and task.completed_at and task.created_at:
+            secs = int((task.completed_at - task.created_at).total_seconds())
+            dur = f"{secs}s（建单→回填）" if secs < 3600 else f"{secs // 60}min（建单→回填）"
+        elif task and st in ("pending", "timeout"):
+            mins = int((datetime.now() - task.created_at).total_seconds() // 60) if task.created_at else 0
+            dur = f"已等 {mins}min（建单→此刻）"
+
+        result = (r.last_report or "").strip().replace("\n", " ")
+        if len(result) > 90:
+            result = result[:90] + "…"
+        if not result:
+            result = ("最近回填 " + r.last_report_at.strftime("%m-%d %H:%M")) if r.last_report_at else "还没回填过"
+        ops = ""
+        if is_admin(me) and r.status == "active":
+            if ex and st not in ("ok", "fail", "skipped"):
+                ops += (f'<form method="post" action="/routines/{r.id}/run-now" style="display:inline">'
+                        f'<button class="btn btn-sm" style="background:#27ae60">立即跑</button></form> ')
+            if not ex and st in ("pending", "timeout"):
+                ops += (f'<form method="post" action="/routines/{r.id}/nudge" style="display:inline">'
+                        f'<button class="btn btn-ghost btn-sm">催办</button></form> ')
+        if task:
+            ops += f'<a class="muted" style="font-size:13px" href="/tasks/{task.id}">详情</a>'
+
+        # 近 7 天：该跑几天、真完成几天
+        d_need = d_done = 0
+        for i in range(7):
+            d = (now - timedelta(days=i))
+            if str(d.isoweekday()) not in (r.weekdays or ""):
+                continue
+            if r.status != "active" and i == 0:
+                continue
+            d_need += 1
+            t2 = (db.query(Task).filter(Task.routine_id == r.id,
+                                        Task.run_date == d.strftime("%Y-%m-%d")).first())
+            if t2 and t2.status == "completed":
+                d_done += 1
+        body_rows += (
+            f'<tr><td style="white-space:nowrap">{esc(r.at_time)}</td>'
+            f'<td>{esc(r.name)}<div class="muted" style="font-size:12px">'
+            f'{"平台自算 · " + esc(ex) if ex else "等外部回填"}</div></td>'
+            f'<td><span class="badge" style="background:{state_color}">'
+            f'{esc(state_text)}</span></td>'
+            f'<td class="muted" style="font-size:12px">{esc(dur)}</td>'
+            f'<td style="font-size:13px">{esc(result) or "—"}</td>'
+            f'<td class="muted" style="font-size:12px">{d_done}/{d_need}</td>'
+            f'<td>{ops}</td></tr>'
+        )
+    if not rows:
+        body_rows = '<tr><td colspan="7" class="muted">还没有例程。</td></tr>'
+
+    def _bar(done: int, need: int, color: str) -> str:
+        pct = int(done / need * 100) if need else 0
+        return (f'<div class="progress"><i style="width:{pct}%;background:{color}"></i></div>'
+                f'<span class="muted">{done}/{need}（{pct}%）</span>')
+
+    notice = ""
+    if request.query_params.get("ok"):
+        notice = f'<div class="flash ok">{esc(request.query_params.get("ok"))}</div>'
+    if request.query_params.get("err"):
+        notice += f'<div class="flash err">{esc(request.query_params.get("err"))}</div>'
+
+    off_day = all(str(weekdays_today) not in (r.weekdays or "") for r in rows) if rows else False
+    body = (
+        f'<h2>例程执行器看板</h2>{notice}'
+        + (f'<div class="flash ok">今天是{_WEEKDAY_CN.get(weekdays_today, "")}，'
+           f'不在任何例程的排班星期里（多数是周一至周五）。下表是每条最近一次的情况，'
+           f'想补跑就点「立即跑」（仅平台自算的能补）。</div>' if off_day else '')
+        + f'<p class="muted">只报能查证的数：<b>耗时一律是「建单 → 回填」的间隔</b>，不是脚本计算耗时；'
+        f'「近7天」按例程自己的星期设置算该跑几天、真完成几天。北京时间 {now.strftime("%Y-%m-%d %H:%M")}。</p>'
+        f'<div class="card"><h3 style="margin-top:0">今天（{esc(today)}）</h3>'
+        f'<p style="margin:6px 0"><b style="color:#27ae60">平台自算</b>：{stat["auto"][1]}/{stat["auto"][0]} 条完成</p>'
+        + _bar(stat["auto"][1], stat["auto"][0], "linear-gradient(90deg,#27ae60,#2ecc71)")
+        + f'<p style="margin:12px 0 6px"><b style="color:#e67e22">等外部回填</b>：'
+          f'{stat["ext"][1]}/{stat["ext"][0]} 条完成，超时 {stat["timeout"]} 条</p>'
+        + _bar(stat["ext"][1], stat["ext"][0], "linear-gradient(90deg,#e67e22,#f39c12)")
+        + '</div>'
+        f'<div class="card"><table>'
+        f'<tr><th>时间</th><th>例程 / 执行器</th><th>今天状态</th><th>耗时</th>'
+        f'<th>结果</th><th>近7天</th><th>操作</th></tr>{body_rows}</table></div>'
+        f'<p class="muted">说明：「立即跑」只在平台自算的例程上出现，点了会真的再跑一次并回填；'
+        f'「催办」只写平台内提醒与流水，<b>不会替你发飞书</b>——平台没有你外部的推送凭据。</p>'
+        f'<p><a class="btn btn-ghost btn-sm" href="/routines">← 回例程列表</a></p>'
+    )
+    return HTMLResponse(render("例程看板", body, me, active="/routines", unread=unread_count(db, me)))
+
+
+@app.post("/routines/{rid}/run-now")
+async def routine_run_now(rid: int, request: Request, db: Session = Depends(get_db)):
+    """v3.53：平台自算的例程可以在这里补跑一次（外部回填的替不了，明说）。"""
+    me = get_user_optional(request, db)
+    if not is_admin(me):
+        return RedirectResponse("/login", status_code=303)
+    r = db.query(Routine).filter(Routine.id == rid).first()
+    if not r:
+        return RedirectResponse("/routines/dashboard?err=例程不存在", status_code=303)
+    if not (r.executor or "").strip():
+        return RedirectResponse(
+            url="/routines/dashboard?err=" + url_quote("这条是等外部回填的，平台替它跑不了；只能在平台外跑完再回填"),
+            status_code=303)
+    now = now_bj()
+    st = _routine_state_today(r, now.strftime("%Y-%m-%d"))
+    if st in ("ok", "fail", "skipped"):
+        return RedirectResponse(
+            url="/routines/dashboard?err=" + url_quote(f"今天已经是「{ROUTINE_STATE_TEXT.get(st, st)}」，不重复跑"),
+            status_code=303)
+    t = create_task_for_routine(db, r, now)
+    log_message(db, "例程自算", f"「{r.name}」被 {me.username} 手动补跑一次。", me, t.id)
+    db.commit()
+    asyncio.create_task(_exec_routine_async(r.id))
+    return RedirectResponse(url="/routines/dashboard?ok=" + url_quote(f"「{r.name}」已开始跑，几秒后刷新本页看结果"),
+                            status_code=303)
+
+
+@app.post("/routines/{rid}/nudge")
+def routine_nudge(rid: int, request: Request, db: Session = Depends(get_db)):
+    """v3.53：催办只写平台内提醒与流水 —— 平台没有外部推送凭据，不假装发了飞书。"""
+    me = get_user_optional(request, db)
+    if not is_admin(me):
+        return RedirectResponse("/login", status_code=303)
+    r = db.query(Routine).filter(Routine.id == rid).first()
+    if not r:
+        return RedirectResponse("/routines/dashboard?err=例程不存在", status_code=303)
+    today = now_bj().strftime("%Y-%m-%d")
+    task = (db.query(Task).filter(Task.routine_id == r.id, Task.run_date == today)
+            .order_by(Task.id.desc()).first())
+    log_message(db, "例程催办",
+                f"「{r.name}」到点还没回填，已催办（平台内提醒；外部脚本要你自己去跑）。", me,
+                task.id if task else None)
+    db.commit()
+    return RedirectResponse(url="/routines/dashboard?ok=" + url_quote(f"已催办「{r.name}」：写了平台提醒，快去外部环境跑完回填"),
+                            status_code=303)
 
 
 @app.get("/routines")
@@ -8161,7 +8329,10 @@ def routines_page(request: Request, db: Session = Depends(get_db)):
         f'<p class="muted">到点自动建单。标「平台自算」的例程由平台自己抓行情、算完直接回填；'
         f'标「等外部回填」的仍由你原来那套环境跑完回填。北京时间 {now.strftime("%Y-%m-%d %H:%M")}，'
         f'今天已完成 {done}/{len(rows)}。</p>'
-        f'{notice}<div class="card"><table>'
+        f'{notice}'
+        f'<p><a class="btn btn-sm" style="background:#3498db" href="/routines/dashboard">'
+        f'📊 执行器看板（哪些在跑、哪些只是等回填）</a></p>'
+        f'<div class="card"><table>'
         f'<tr><th>时间</th><th>作业</th><th>今日状态</th><th>最近回填</th><th>操作</th></tr>'
         f'{body_rows}</table></div>{token_box}'
     )

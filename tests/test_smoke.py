@@ -795,6 +795,35 @@ def main():
     n_after = int(m3.group(1)) if m3 else -1
     check("重复沉淀不重复建（幂等）", n_after == n_before, (n_before, n_after))
 
+    # ---------- v3.53 例程执行器看板 ----------
+    print("[18e] 例程执行器看板")
+    r = admin.get("/routines/dashboard")
+    check("看板页 200", r.status_code == 200, r.status_code)
+    check("看板区分平台自算/等外部回填", "平台自算" in r.text and "等外部回填" in r.text)
+    check("看板写明耗时口径（建单→回填）", "建单 → 回填" in r.text or "建单→回填" in r.text)
+    check("看板有近 7 天列", "近7天" in r.text)
+    r = admin.get("/routines")
+    check("例程页有看板入口", "/routines/dashboard" in r.text)
+    dash = admin.get("/routines/dashboard").text
+    all_ids = {int(x) for x in re.findall(r"/routines/(\d+)/toggle", admin.get("/routines").text)}
+    auto_ids = {int(x) for x in re.findall(r"/routines/(\d+)/run-now", dash)}
+    ext_ids = all_ids - auto_ids
+    auto_id = sorted(auto_ids)[0] if auto_ids else 0
+    ext_id = sorted(ext_ids)[0] if ext_ids else 0
+    check("看板里能分出平台自算/等外部回填两类", auto_id > 0 and ext_id > 0, (sorted(auto_ids), sorted(ext_ids)))
+    r = admin.post(f"/routines/{ext_id}/run-now")
+    check("外部回填的例程不给「立即跑」（明说替不了）",
+          "err=" in r.headers.get("location", "") and "%E5%A4%96%E9%83%A8%E5%9B%9E%E5%A1%AB" in r.headers.get("location", ""),
+          r.headers.get("location", "")[:40])
+    r = admin.post(f"/routines/{ext_id}/nudge")
+    check("催办只写平台提醒并返回 303", r.status_code == 303 and "ok=" in r.headers.get("location", ""),
+          r.status_code)
+    r = admin.post(f"/routines/{auto_id}/run-now")
+    check("平台自算的例程可立即补跑", r.status_code == 303 and "ok=" in r.headers.get("location", ""),
+          r.headers.get("location", "")[:40])
+    r = anon.get("/routines/dashboard")
+    check("匿名看板跳登录", r.status_code == 303, r.status_code)
+
     # ---------- 清理 ----------
     print("[19] 清理与退出")
     r = admin.post(f"/tasks/{task_id}/delete")
