@@ -49,7 +49,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ai as ai_engine
 
 # --------------------------------------------------------------------------- 配置
-APP_VERSION = "v3.44"
+APP_VERSION = "v3.45"
 
 # ---- 派发并发上限：防"点十下发四十次调用"把预算烧穿 ----
 # 同时最多跑几个任务；多出来的排队等前面跑完（不是拒绝，也不是静默丢弃）
@@ -2462,8 +2462,14 @@ def review_check(step1_text: str, summary: str, strict_first: bool = True) -> tu
         ok, issues = judge_review(summary)
         if ok:
             return True, "", ""
-        # v3.44：有「归属」就打到那一步；没有归属先回「检查总结」自己重写一遍（最便宜），
-        # 而不是一上来就退回方案设计、把后面 4 步全拖着重跑。
+        # v3.44：有「归属」就打到那一步；没有归属先回「检查总结」自己重写一遍（最便宜）。
+        # v3.45：第一轮还要验归属格式，写「某一步」这种含糊说法先打回重写，别让返工打偏。
+        if strict_first:
+            _fmt = owner_format_issue(summary)
+            if _fmt:
+                return (False,
+                        "- 归属：第 5 步「检查总结」 ｜ 问题：问题清单的归属写法不合格 ｜ "
+                        "影响：平台不知道这份清单该打回哪一步，返工会打偏。\n" + _fmt, "检查总结")
         return False, issues, (_owner_target(issues) or "检查总结")
     missing = []
     for n in acs:
@@ -2478,7 +2484,54 @@ def review_check(step1_text: str, summary: str, strict_first: bool = True) -> tu
     ok, issues = judge_review(summary)
     if ok:
         return True, "", ""
+    if strict_first:
+        _fmt = owner_format_issue(summary)
+        if _fmt:
+            return (False,
+                    "- 归属：第 5 步「检查总结」 ｜ 问题：问题清单的归属写法不合格 ｜ "
+                    "影响：平台不知道这份清单该打回哪一步，返工会打偏。\n" + _fmt, "检查总结")
     return False, issues, (_owner_target(issues) or "检查总结")
+
+
+OWNER_LINE_RE = re.compile(r"归属[:：]\s*(?:第\s*\d+\s*步|整体)")
+OWNER_VAGUE_RE = re.compile(r"归属[:：]\s*(某一步|相关环节|上游|前面几步|之前的步骤)")
+
+
+def owner_format_issue(summary: str) -> str:
+    """v3.45：检查第 5 步「2. 发现的问题」的归属写法合不合格。
+    空串=合格；非空=整改要求（原样写进问题清单）。
+    只在验收结论为「不通过」时校验 —— 通过了就没问题要归属，不能拿格式卡一个已通过的结论。
+    """
+    t = summary or ""
+    if "发现的问题" not in t:
+        return ""
+    if ("不通过" not in t) and re.search(r"验收结论[^\n]{0,12}通过", t):
+        return ""
+    lines, _inside = [], False
+    for ln in t.splitlines():                 # 按行扫，别用字符串切 —— 切开后残留的「3.」会被当成条目
+        if "发现的问题" in ln:
+            _inside = True
+            continue
+        if _inside and ("修复建议" in ln or "验收结论" in ln):
+            break
+        if _inside and re.match(r"^\s*(?:[-*·]|\d+[.、)])", ln):
+            lines.append(ln.strip())
+    if not lines:
+        return ("「2. 发现的问题」下面没有条目：有问题的任务必须逐条写 "
+                "`- 归属：第 N 步「步骤名」 ｜ 问题：… ｜ 影响：…`。")
+    vague = [ln for ln in lines if OWNER_VAGUE_RE.search(ln)]
+    bad = [ln for ln in lines if not OWNER_LINE_RE.search(ln)]
+    parts = []
+    if vague:
+        parts.append("这些条目的归属写成「某一步 / 相关环节」这类含糊说法，等于没归属：\n"
+                     + "\n".join("- " + v[:80] for v in vague[:4]))
+    if bad:
+        parts.append("这些条目没有按格式写归属：\n" + "\n".join("- " + b[:80] for b in bad[:4]))
+    if not parts:
+        return ""
+    parts.append("每条都必须以 `- 归属：第 N 步「步骤名」 ｜ 问题：… ｜ 影响：…` 开头；"
+                 "N 用真实步骤序号、步骤名照抄页面；不属于任何一步写 `归属：整体`。")
+    return "\n".join(parts)
 
 
 def _owner_target(issues: str) -> str:
