@@ -715,6 +715,34 @@ def main():
     r = admin.post("/admin/ai-providers/1/delete")
     hz = admin.get("/healthz").json()
     check("删除后引擎数与库都清干净", r.status_code == 303 and hz.get("ai_engines") == 17, hz.get("ai_engines"))
+
+    # ---------- v3.50 一把 Key 挂多个模型 / 接入后自动试调 ----------
+    print("[18c] 同 Key 多模型")
+    admin.post("/admin/ai-radar/add", data={"name": "第二家", "vendor": "X"})
+    page = admin.get("/admin/ai-radar").text
+    cid = int(sorted(set(re.findall(r"/admin/ai-radar/(\d+)/integrate", page)))[-1])
+    r = admin.post(f"/admin/ai-radar/{cid}/integrate", data={
+        "engine_name": "accv2", "display": "第二家", "base_url": "https://api.example.com/v1",
+        "model": "acc-model", "api_key": "sk-smoke-4321"})
+    check("接入仍返回 303（自动试调失败也放行，只在提示里说）", r.status_code == 303, r.status_code)
+    page = admin.get("/admin/ai-radar").text
+    check("接入后写了「自动试调」日志", "接入后自动试调" in page)
+    pid = int(sorted(set(re.findall(r"/admin/ai-providers/(\d+)/add-model", page)))[-1])
+    r = admin.post(f"/admin/ai-providers/{pid}/add-model", data={
+        "engine_name": "accv2b", "display": "第二家·另一个模型", "model": "acc-model-2"})
+    hz = admin.get("/healthz").json()
+    check("用同一把密钥挂新模型 → 引擎数 +1", r.status_code == 303 and hz.get("ai_engines") == 19,
+          hz.get("ai_engines"))
+    page = admin.get("/admin/ai-radar").text
+    check("已接入表有「再挂一个模型」入口", "用同一把密钥再挂一个模型" in page)
+    check("新引擎继承同一把密钥（尾号 4321，不用再粘）", page.count("密钥尾号 4321") >= 2)
+    check("接入表单有「从剪贴板粘贴」按钮", "从剪贴板粘贴" in page and "pasteKey" in page)
+    r = admin.post(f"/admin/ai-providers/{pid}/add-model", data={"engine_name": "accv2c", "model": ""})
+    check("挂模型缺模型名被拒", "err=" in r.headers.get("location", ""))
+    for p in sorted(set(re.findall(r"/admin/ai-providers/(\d+)/add-model", page))):
+        admin.post(f"/admin/ai-providers/{p}/delete")
+    hz = admin.get("/healthz").json()
+    check("清理两个引擎后回到 17", hz.get("ai_engines") == 17, hz.get("ai_engines"))
     r = anon.get("/admin/ai-radar")
     check("匿名访问 AI 雷达跳登录", r.status_code == 303, r.status_code)
 

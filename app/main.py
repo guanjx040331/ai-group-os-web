@@ -49,7 +49,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ai as ai_engine
 
 # --------------------------------------------------------------------------- 配置
-APP_VERSION = "v3.49"
+APP_VERSION = "v3.50"
 
 # ---- 派发并发上限：防"点十下发四十次调用"把预算烧穿 ----
 # 同时最多跑几个任务；多出来的排队等前面跑完（不是拒绝，也不是静默丢弃）
@@ -6533,6 +6533,21 @@ function applyPreset(sel) {
 </script>
 """
 
+PASTE_JS = """
+<script>
+async function pasteKey() {
+  var box = document.getElementById('apiKeyBox');
+  if (!box) return;
+  try {
+    var t = await navigator.clipboard.readText();
+    if (t) { box.value = t.trim(); box.focus(); return; }
+  } catch (e) {}
+  box.focus(); box.select();
+  alert('浏览器没给剪贴板权限：长按输入框选「粘贴」也一样。');
+}
+</script>
+"""
+
 
 def _fernet():
     """用 JWT_SECRET 派生加密密钥。换过 JWT_SECRET，旧密文就解不开了 —— 这是有意的。"""
@@ -6587,6 +6602,19 @@ def _load_dynamic_engines() -> int:
 def _radar_log(db: Session, discovery_id, step: str, status: str, detail: str = ""):
     db.add(AIIntegrationLog(discovery_id=discovery_id, step=step, status=status,
                             detail=(detail or "")[:2000]))
+
+
+async def _probe_engine(name: str, timeout: float = 25.0) -> tuple:
+    """接上立刻试一句，省掉用户手点「测一次」。超时自己掐断，不让页面转两分半。"""
+    import asyncio
+    try:
+        text = await asyncio.wait_for(
+            ai_engine.chat(name, "只回四个字：连接正常", "你是连通性测试助手。"), timeout=timeout)
+        return True, (text or "").strip()[:80]
+    except asyncio.TimeoutError:
+        return False, f"{int(timeout)} 秒内没响应"
+    except Exception as e:  # AIError 及网络异常都按「不通」处理，不抛给页面
+        return False, str(e)[:200]
 
 
 async def _fetch_doc_text(url: str, limit: int = 14000) -> tuple:
@@ -6680,7 +6708,9 @@ async def admin_ai_radar(request: Request, db: Session = Depends(get_db)):
                     f'<p><label>模型名<br><input name="model" style="width:100%" '
                     f'value="{esc(prefill["model"])}" placeholder="cursor-fast"></label></p>'
                     f'<p><label>API Key（加密入库，页面不会回显）<br>'
-                    f'<input name="api_key" style="width:100%" placeholder="sk-..."></label></p>'
+                    f'<input name="api_key" id="apiKeyBox" style="width:100%" placeholder="sk-..."></label>'
+                    f'<button type="button" class="btn btn-ghost btn-sm" onclick="pasteKey()">'
+                    f'从剪贴板粘贴</button></p>'
                     f'<p><label>擅长什么（选填）<br><input name="strengths" style="width:100%" '
                     f'placeholder="代码生成、Agent 执行"></label></p>'
                     f'<p><label>接入后直接设成哪个岗位的主选（选填）<br>'
@@ -6736,6 +6766,21 @@ async def admin_ai_radar(request: Request, db: Session = Depends(get_db)):
                       f'<form method="post" action="/admin/ai-providers/{row.id}/delete" style="display:inline" '
                       f'onsubmit="return confirm(\'删除这家引擎？密钥会一起清掉。\')">'
                       f'<button class="btn btn-sm btn-ghost">删除</button></form>'
+                      f'</td></tr>'
+                      f'<tr><td colspan="5" style="border-top:none;padding-top:0">'
+                      f'<details><summary style="cursor:pointer;font-size:13px;color:#2980b9">'
+                      f'＋ 用同一把密钥再挂一个模型（换模型不换 Key）</summary>'
+                      f'<form method="post" action="/admin/ai-providers/{row.id}/add-model" style="margin-top:8px">'
+                      f'<p class="muted" style="font-size:12px">接口地址和密钥沿用这一行，只填新模型；'
+                      f'新引擎单独进度、单独绑岗位、单独停用，不连带删原来那个。</p>'
+                      f'<p><label>新引擎名（小写英文，不能重名）<br>'
+                      f'<input name="engine_name" style="width:100%" placeholder="{esc(row.name)}_v2"></label></p>'
+                      f'<p><label>显示名<br><input name="display" style="width:100%" '
+                      f'placeholder="{esc(row.display or row.name)} · 另一个模型"></label></p>'
+                      f'<p><label>模型名<br><input name="model" style="width:100%" '
+                      f'placeholder="例如 qwen-plus / deepseek-ai/DeepSeek-V4"></label></p>'
+                      f'<p><label>擅长什么（选填）<br><input name="strengths" style="width:100%"></label></p>'
+                      f'<button class="btn btn-sm" type="submit">挂上这个模型</button></form></details>'
                       f'</td></tr>')
     prov_box = ('<div class="card"><h3>平台内已接入（' + str(db.query(AIProvider).count()) + '）</h3>'
                 + (f'<table class="table"><thead><tr><th>引擎</th><th>接口 / 模型</th>'
@@ -6780,7 +6825,7 @@ async def admin_ai_radar(request: Request, db: Session = Depends(get_db)):
     body = (f'<h2>AI 雷达 / 自主接入</h2>'
             f'<p class="muted">平台自己读文档、自己注册、自己验证；密钥加密入库，页面不回显明文。</p>'
             f'{add_box.replace("__DOC_OPTIONS__", _doc_options())}'
-            f'{cand_box}{prov_box}{RADAR_HELP}{log_box}{PRESET_JS}{DOC_JS}')
+            f'{cand_box}{prov_box}{RADAR_HELP}{log_box}{PRESET_JS}{DOC_JS}{PASTE_JS}')
     return HTMLResponse(render("AI 雷达", body, me, notice_from(request), "/admin/ai-radar",
                                unread=unread_count(db, me)))
 
@@ -6893,8 +6938,15 @@ async def ai_radar_integrate(cid: int, request: Request, db: Session = Depends(g
         log_message(db, "AI 接入", f"已接入引擎「{display}」（{engine_name}），地址 {base}，模型 {model}。", me)
         audit(db, me, "接入AI引擎", "ai_provider", row.id, f"{engine_name} {base}", request)
         db.commit()
-        tip = f"已接入 {display}；下一步点「测一次」验证真能调通"
-        if not api_key:
+        tip = f"已接入 {display}（{engine_name}）"
+        if api_key:
+            ok, msg = await _probe_engine(engine_name, timeout=25.0)
+            row.verified_at = datetime.now()
+            row.last_error = "" if ok else f"自动试调失败：{msg}"
+            _radar_log(db, c.id, "接入后自动试调", "ok" if ok else "failed", msg)
+            db.commit()
+            tip += "，已经试调通了" if ok else f"，但试调没通：{msg[:80]}"
+        else:
             tip += "（没填密钥，不会进主备池）"
         return RedirectResponse(url=f"/admin/ai-radar?ok={url_quote(tip)}", status_code=303)
     except (ai_engine.AIError, ValueError) as e:
@@ -6960,6 +7012,61 @@ async def ai_radar_delete(cid: int, request: Request, db: Session = Depends(get_
     log_message(db, "AI 雷达", f"删除候选「{name}」。", me)
     db.commit()
     return RedirectResponse(url=f"/admin/ai-radar?ok={url_quote('已删除候选：' + name)}", status_code=303)
+
+
+@app.post("/admin/ai-providers/{pid}/add-model")
+async def ai_provider_add_model(pid: int, request: Request, db: Session = Depends(get_db)):
+    """用同一把已加密的密钥再挂一个模型：不重新解密、不让用户再粘一次 Key。"""
+    me, gate = admin_gate(request, db)
+    if gate:
+        return gate
+    row = db.query(AIProvider).filter(AIProvider.id == pid).first()
+    if not row:
+        return RedirectResponse(url="/admin/ai-radar?err=这家引擎不存在", status_code=303)
+    form = await request.form()
+    engine_name = (form.get("engine_name") or "").strip().lower()
+    display = (form.get("display") or "").strip()
+    model = (form.get("model") or "").strip()
+    strengths = (form.get("strengths") or "").strip()
+    if not model:
+        return RedirectResponse(url=f"/admin/ai-radar?err={url_quote('模型名不能为空')}", status_code=303)
+    try:
+        key = dec_secret(row.key_enc) if row.key_enc else ""
+        ai_engine.register_dynamic(
+            engine_name,
+            {"display": display or f"{row.display or row.name} · {model}",
+             "base": row.base_url, "model": model, "strengths": strengths or row.strengths or ""},
+            key=key)
+        exists = db.query(AIProvider).filter(AIProvider.name == engine_name).first()
+        if exists and exists.id != row.id:
+            ai_engine.unregister_dynamic(engine_name)
+            return RedirectResponse(url=f"/admin/ai-radar?err={url_quote('引擎名已存在：' + engine_name)}",
+                                    status_code=303)
+        new = AIProvider(name=engine_name, display=display or f"{row.display or row.name} · {model}",
+                         base_url=row.base_url, model=model, strengths=strengths,
+                         key_enc=row.key_enc, key_tail=row.key_tail, enabled=True,
+                         source="radar-model", last_error="")
+        db.add(new)
+        db.flush()
+        _radar_log(db, None, "挂同 Key 新模型", "ok",
+                   f"{engine_name} ← {row.name} 的密钥，模型 {model}（{row.base_url}）")
+        log_message(db, "AI 接入",
+                    f"用「{row.display or row.name}」的同一把密钥挂上新模型 {model}（引擎 {engine_name}）。", me)
+        audit(db, me, "挂同Key新模型", "ai_provider", new.id, f"{engine_name} {model}", request)
+        db.commit()
+        ok, msg = await _probe_engine(engine_name, timeout=25.0)
+        if ok:
+            new.verified_at = datetime.now()
+            db.commit()
+        return RedirectResponse(
+            url=f"/admin/ai-radar?ok={url_quote('已挂上 ' + model + '；' + ('试调通了' if ok else '试调未通：' + msg[:80]))}",
+            status_code=303)
+    except (ai_engine.AIError, ValueError) as e:
+        db.rollback()
+        _radar_log(db, None, "挂同 Key 新模型", "failed", str(e)[:800])
+        db.commit()
+        return RedirectResponse(url=f"/admin/ai-radar?err={url_quote('挂模型失败：' + str(e)[:150])}",
+                                status_code=303)
 
 
 @app.post("/admin/ai-providers/{pid}/toggle")
