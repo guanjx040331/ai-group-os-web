@@ -7,14 +7,14 @@ AI Group OS · v3.2
 
 新列：agents.provider（引擎键），由启动幂等迁移补齐，旧库直接沿用。
 """
-from fastapi import FastAPI, Request, Depends, HTTPException
+from fastapi import FastAPI, Request, Depends, HTTPException, UploadFile, File, Form
 from fastapi.responses import HTMLResponse, RedirectResponse, JSONResponse, StreamingResponse
 from sqlalchemy import (create_engine, Column, Integer, String, Text, DateTime, ForeignKey, text,
                         Boolean, Float, func, or_)
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import sessionmaker, Session, relationship
 from datetime import datetime, timedelta
-from typing import Optional
+from typing import Optional, List
 from html import escape as esc
 from contextlib import asynccontextmanager
 import re
@@ -49,7 +49,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ai as ai_engine
 
 # --------------------------------------------------------------------------- 配置
-APP_VERSION = "v3.45"
+APP_VERSION = "v3.46"
 
 # ---- 派发并发上限：防"点十下发四十次调用"把预算烧穿 ----
 # 同时最多跑几个任务；多出来的排队等前面跑完（不是拒绝，也不是静默丢弃）
@@ -3043,7 +3043,7 @@ async def task_detail(request: Request, task_id: int, db: Session = Depends(get_
         exec_note = ('<p class="muted" style="color:#e67e22;margin:4px 0 0">'
                      '⚠️ 平台侧跑不到你本机（Termux / ~/fin）的文件与脚本。这一步的产出是命令清单 + 状态声明；'
                      '除非正文第一行写了「【执行状态：真跑】」，否则里面的输出都不是真实执行结果。'
-                     '派发时已把项目资料清单、近几次真实产出、平台看不到的路径一起交给它，'
+                     '派发时已把项目资料清单、已登记的本机脚本、近几次真实产出、平台看不到的路径一起交给它，'
                      '正文里引用材料都会写明来源。</p>'
                      if s.title == "任务执行" else '')
         badge_fin = ' <span class="badge" style="background:#f39c12">💰 财务</span>' if is_finance else ''
@@ -3595,12 +3595,14 @@ async def _run_pipeline_body(task_id: int):
                 planned_display = ai_engine.SPECS.get(planned, {}).get("display", planned)
                 _extra = ("" if sub_title in AI_STEP_HINT
                           else ((agent.capability_profile or "") if agent else ""))
-                _materials, _mstat = "", {"docs": 0, "history": 0, "knowledge": 0}
+                _materials, _mstat = "", {"docs": 0, "history": 0, "knowledge": 0, "scripts": 0}
                 if sub_title in ("任务执行", "执行处理"):
                     _materials, _mstat = _real_materials(db, task, sub_title)
+                    _sc = _mstat.get("scripts", 0)
                     log_message(db, "材料带入",
                                 f"「{sub_title}」已带入真实材料：项目资料 {_mstat['docs']} 份、"
-                                f"历史产出 {_mstat['history']} 条、项目经验 {_mstat['knowledge']} 条；"
+                                f"本机脚本 {_sc} 份、历史产出 {_mstat['history']} 条、"
+                                f"项目经验 {_mstat['knowledge']} 条；"
                                 f"同时列明 {len(BLIND_SPOTS)} 处平台看不到的路径。",
                                 _user(db, creator_id), task_id, sub_id)
                     db.commit()
@@ -3757,10 +3759,11 @@ BLIND_SPOTS = [
 def _real_materials(db: Session, task, sub_title: str, limit: int = 3):
     """v3.42：把「平台里到底有什么能引用的真东西」摊给这一步的 AI，并明说哪些它看不见。
     返回 (提示词段落, 统计 dict)。没有材料时也照样返回一段 —— 「没材料」本身就是要它知道的实话。"""
-    parts, stat = [], {"docs": 0, "history": 0, "knowledge": 0}
+    parts, stat = [], {"docs": 0, "history": 0, "knowledge": 0, "scripts": 0}
     p = _project_of_task(db, task)
     if p:
-        docs = (db.query(ProjectDoc).filter(ProjectDoc.project_id == p.id)
+        docs = (db.query(ProjectDoc).filter(ProjectDoc.project_id == p.id,
+                                            ProjectDoc.category != LOCAL_SCRIPT_CAT)
                 .order_by(ProjectDoc.created_at.desc()).limit(8).all())
         stat["docs"] = len(docs)
         if docs:
@@ -3772,8 +3775,9 @@ def _real_materials(db: Session, task, sub_title: str, limit: int = 3):
                              f"{'：' + ex if ex else '：只有登记信息，没有正文'}")
             parts.append("【项目资料库（平台内，可以直接引用）】\n" + "\n".join(lines))
         else:
-            parts.append("【项目资料库】这个项目还没有登记任何资料文件——"
-                         "下面凡涉及具体文件内容的地方，你没有依据，不许自己编。")
+            parts.append("【项目资料库】这个项目还没有登记任何文档类资料（不含本机脚本）——"
+                         "下面凡涉及具体文件内容的地方，你没有依据，不许自己编；"
+                         "本机脚本另有单独一段，只按那一段里有的引用。")
 
         kn = (db.query(Knowledge).filter(Knowledge.scope == "project",
                                          Knowledge.project_id == p.id)
@@ -3782,6 +3786,21 @@ def _real_materials(db: Session, task, sub_title: str, limit: int = 3):
         if kn:
             parts.append("【这个项目踩过的坑 / 已知事实】\n" + "\n".join(
                 f"- {k.title}（来源 {k.source}）：{(k.content or '')[:140]}" for k in kn))
+
+        # v3.46：本机脚本单独一段 —— 这些正文是用户自己贴/传上来的，第 4 步能真引用
+        scripts = _local_scripts(db, p.id)[:6]
+        stat["scripts"] = len(scripts)
+        if scripts:
+            blocks = []
+            for d in scripts:
+                ex = (d.excerpt or "").strip()
+                funcs = _script_funcs(ex)
+                blocks.append(f"- {d.title}（{d.path or '路径未填'}，{d.size or 0} 字）"
+                              + (f"　函数/类：{funcs}" if funcs else "")
+                              + f"\n  正文摘录：{ex[:700]}")
+            parts.append("【已登记的本机脚本（用户自己贴/传上来的正文，可以引用；"
+                         "引用时写清是哪一条、哪个函数，别把它当成你跑过的证据）】\n"
+                         + "\n".join(blocks))
 
     # 同一步骤在本项目（没项目就全局）最近的已完成产出，只取真实存下来的正文
     q = (db.query(SubTask, Task).join(Task, SubTask.task_id == Task.id)
@@ -3804,7 +3823,12 @@ def _real_materials(db: Session, task, sub_title: str, limit: int = 3):
 
     parts.append("【平台看不到、你也没有的东西（这些一律不许写成已经拿到或已经跑过）】\n"
                  + "\n".join(f"- {b}" for b in BLIND_SPOTS)
-                 + "\n要用到上面这些而实际没拿到，就在正文里直说「环境不具备 / 未执行」，并写清缺哪一个。")
+                 + "\n要用到上面这些而实际没拿到，就在正文里直说「环境不具备 / 未执行」，并写清缺哪一个。"
+                 + (f"\n（例外：这个项目已登记 {stat.get('scripts', 0)} 份本机脚本，正文在上面那一段里，"
+                    f"这些可以直接引用；没登记过的脚本仍等于你看不到。）"
+                    if stat.get("scripts") else
+                    "\n（这个项目一份本机脚本都没登记：凡是提到「我调用了某脚本 / 脚本会这样跑」，"
+                    "一律算编造——平台读不到你本机的路径。）"))
     return "\n\n".join(parts), stat
 
 
@@ -6731,10 +6755,11 @@ def project_detail(project_id: int, request: Request, db: Session = Depends(get_
         f' <span class="muted">· {esc(("平台自算" if r.executor else "等外部回填"))}'
         f' · 宽限 {r.grace_minutes} 分</span></p>' for r in rs)
         if rs else '<p class="muted">这个项目还没有例程。</p>')
+    n_scripts = len(_local_scripts(db, p.id))
     body = (
         f'<h2>{esc(p.name)} {" " + PRIMARY_BADGE if p.is_primary else ""}</h2>'
         f'<p class="muted">代号 {esc(p.code)} · {"启用" if p.status == "active" else "已归档"}'
-        f' · 资料 {len(docs)} 篇 · 建于 {p.created_at.strftime("%Y-%m-%d") if p.created_at else ""}</p>'
+        f' · 资料 {len(docs)} 篇 · <a href="/projects/{p.id}/local-scripts">本机脚本登记（{n_scripts}）</a> · 建于 {p.created_at.strftime("%Y-%m-%d") if p.created_at else ""}</p>'
         f'{("<p class=muted style=font-size:12px>原资料位置：" + esc(p.source_path) + "（平台只读登记，不访问该路径）</p>") if p.source_path else ""}'
         f'<div class="card"><h3>背景与目标</h3>'
         f'<pre style="white-space:pre-wrap;word-break:break-word;margin:0">{esc(p.brief or "（未填写）")}</pre></div>'
@@ -6748,6 +6773,201 @@ def project_detail(project_id: int, request: Request, db: Session = Depends(get_
         f'<div class="card"><h3>例程（{len(rs)}）</h3>{rt_box}</div>'
     )
     return HTMLResponse(render(p.name, body, me, active="/projects", unread=unread_count(db, me)))
+
+
+# --------------------------------------------------------------------------- v3.46 本机脚本登记
+LOCAL_SCRIPT_CAT = "本机脚本"
+LOCAL_SCRIPT_EXCERPT = 20000      # 单份脚本正文入库上限（字符）；超出只存前段并标注截断
+
+
+def _local_scripts(db: Session, project_id: int):
+    return (db.query(ProjectDoc)
+            .filter(ProjectDoc.project_id == project_id,
+                    ProjectDoc.category == LOCAL_SCRIPT_CAT)
+            .order_by(ProjectDoc.created_at.desc()).all())
+
+
+def _script_funcs(body: str, limit: int = 10) -> str:
+    """从正文里挑出函数/类名，给 AI 一个"这脚本能干什么"的抓手，不用它去猜。"""
+    names = re.findall(r"(?m)^\s*(?:async\s+)?(?:def|class)\s+([A-Za-z_][A-Za-z0-9_]*)", body or "")
+    return "、".join(names[:limit]) + ("…" if len(names) > limit else "")
+
+
+def _save_local_script(db: Session, project_id: int, path: str, body: str,
+                       purpose: str = "", name: str = "") -> ProjectDoc:
+    """同一路径重复登记就覆盖正文（不新增一堆同名的旧版本）。"""
+    path = (path or "").strip()[:400]
+    body = (body or "").replace("\r\n", "\n").strip()
+    full = len(body)
+    store = body[:LOCAL_SCRIPT_EXCERPT]
+    if full > LOCAL_SCRIPT_EXCERPT:
+        store += f"\n…（正文共 {full} 字，平台只存前 {LOCAL_SCRIPT_EXCERPT} 字，后面没存）"
+    title = (name or os.path.basename(path) or "本机脚本").strip()[:200]
+    if purpose.strip():
+        title = f"{title} · {purpose.strip()[:40]}"
+    doc = None
+    if path:
+        doc = (db.query(ProjectDoc)
+               .filter(ProjectDoc.project_id == project_id,
+                       ProjectDoc.category == LOCAL_SCRIPT_CAT,
+                       ProjectDoc.path == path).first())
+    if not doc:
+        doc = ProjectDoc(project_id=project_id, category=LOCAL_SCRIPT_CAT, path=path)
+        db.add(doc)
+    doc.title = title
+    doc.ext = (os.path.splitext(path or title)[1] or "")[:10]
+    doc.size = full
+    doc.excerpt = store
+    doc.created_at = datetime.now()
+    return doc
+
+
+@app.get("/projects/{project_id}/local-scripts")
+def local_scripts_page(project_id: int, request: Request, db: Session = Depends(get_db)):
+    me = get_user_optional(request, db)
+    if not me:
+        return RedirectResponse("/login", status_code=303)
+    p = db.query(Project).filter(Project.id == project_id).first()
+    if not p:
+        raise HTTPException(status_code=404, detail="项目不存在")
+    rows = _local_scripts(db, p.id)
+    notice = ""
+    if request.query_params.get("ok"):
+        notice = f'<p style="color:#27ae60">{esc(request.query_params.get("ok"))}</p>'
+    if request.query_params.get("err"):
+        notice = f'<p style="color:#c0392b">{esc(request.query_params.get("err"))}</p>'
+
+    lis = ""
+    for d in rows:
+        funcs = _script_funcs(d.excerpt or "")
+        lis += (f'<details style="margin:8px 0;padding:8px 10px;border-left:2px solid #6366f1">'
+                f'<summary style="cursor:pointer"><b>{esc(d.title)}</b> '
+                f'<span class="muted">· {d.size or 0} 字 · {d.created_at.strftime("%m-%d %H:%M") if d.created_at else ""}</span></summary>'
+                f'<p class="muted" style="margin:6px 0;font-size:12px;word-break:break-all">'
+                f'{esc(d.path or "（没填路径）")}</p>'
+                f'{"<p class=muted style=font-size:12px>函数/类：" + esc(funcs) + "</p>" if funcs else ""}'
+                f'<pre style="white-space:pre-wrap;word-break:break-word;max-height:300px;overflow:auto;'
+                f'margin:6px 0 0;font-size:12px">{esc((d.excerpt or "")[:2000])}</pre>'
+                + (f'<form method="post" action="/projects/{p.id}/local-scripts/{d.id}/delete" style="margin-top:6px">'
+                   f'<button class="btn btn-ghost" type="submit">删除这条登记</button></form>'
+                   if is_admin(me) else "")
+                + '</details>')
+    list_box = (f'<div class="card"><h3>已登记（{len(rows)}）</h3>'
+                f'<p class="muted">这些脚本本体在你本机（Termux / 电脑），平台跑不到那些路径；'
+                f'但正文已经存在这里，AI 第 4 步可以引用，引用时会写清是哪一条。</p>{lis}</div>'
+                if rows else
+                '<div class="card"><h3>已登记（0）</h3><p class="muted">还没有登记任何本机脚本。'
+                '第 4 步现在只能说「本机脚本我看不到」，登记之后才能真引用里面的函数和参数。</p></div>')
+
+    form_box = ""
+    if is_admin(me):
+        form_box = f'''
+<div class="card"><h3>登记一份脚本（粘贴正文）</h3>
+<p class="muted">打开 Termux 里的脚本，全选复制，粘到下面。路径尽量写全，平台按路径去重——同一路径再登记会覆盖旧版。</p>
+<form method="post" action="/projects/{p.id}/local-scripts/paste">
+  <p><label>本机路径<br><input name="path" style="width:100%" placeholder="/home/user/Doubao/chats/38462644801309186/scripts/rt_push.py"></label></p>
+  <p><label>一句话用途（选填）<br><input name="purpose" style="width:100%" placeholder="推行情与纪律值到 App"></label></p>
+  <p><label>正文<br><textarea name="body" rows="10" style="width:100%;font-family:monospace" placeholder="把脚本内容粘进来"></textarea></label></p>
+  <button class="btn" type="submit">登记</button>
+</form></div>
+<div class="card"><h3>登记脚本文件（可多选）</h3>
+<p class="muted">手机上「文件」里能选到的脚本可以直接传，一次可传多个；文件名会当标题，路径留在你填的目录前缀下。</p>
+<form method="post" action="/projects/{p.id}/local-scripts/upload" enctype="multipart/form-data">
+  <p><label>目录前缀（选填）<br><input name="path_prefix" style="width:100%" placeholder="/home/user/Doubao/chats/38462644801309186"></label></p>
+  <p><label>一句话用途（选填）<br><input name="purpose" style="width:100%" placeholder="交易脚本"></label></p>
+  <p><label>选文件<br><input type="file" name="files" multiple accept=".py,.sh,.js,.json,.md,.txt,.csv"></label></p>
+  <button class="btn" type="submit">上传并登记</button>
+</form></div>
+<div class="card"><h3>为什么要在平台里存一份</h3>
+<p class="muted">平台在 Railway 上，读不到你手机的 Termux，也读不到 /home/user/Doubao/chats/…。
+不登记，AI 写第 4 步时只能凭猜测说「会调用某脚本」，却不知道它真实的参数、门槛和退出码。
+登记后第 4 步会拿到脚本正文摘录与函数清单，写出来的改动才对得上你本机实际在跑的那份。</p></div>
+'''
+
+    body = (f'<h2>{esc(p.name)} · 本机脚本登记</h2>'
+            f'<p class="muted"><a href="/projects/{p.id}">← 回项目</a>'
+            f' · 这类资料只服务于「执行处理 / 任务执行」两步，其余步骤不会带。</p>'
+            f'{notice}{list_box}{form_box}')
+    return HTMLResponse(render("本机脚本", body, me, active="/projects", unread=unread_count(db, me)))
+
+
+@app.post("/projects/{project_id}/local-scripts/paste")
+async def local_script_paste(project_id: int, request: Request, db: Session = Depends(get_db)):
+    me = get_user_optional(request, db)
+    if not is_admin(me):
+        return RedirectResponse("/login", status_code=303)
+    p = db.query(Project).filter(Project.id == project_id).first()
+    if not p:
+        return RedirectResponse(url="/projects?err=项目不存在", status_code=303)
+    form = await request.form()
+    path = (form.get("path") or "").strip()
+    body_txt = (form.get("body") or "").strip()
+    purpose = (form.get("purpose") or "").strip()
+    if not body_txt:
+        return RedirectResponse(url=f"/projects/{p.id}/local-scripts?err=正文是空的，先把脚本内容粘进来", status_code=303)
+    doc = _save_local_script(db, p.id, path, body_txt, purpose)
+    log_message(db, "本机脚本", f"登记本机脚本「{doc.title}」（{doc.size} 字），路径 {doc.path or '未填'}", me)
+    audit(db, me, "登记本机脚本", "project_doc", doc.id, f"{doc.title} {doc.path}", request)
+    db.commit()
+    return RedirectResponse(url=f"/projects/{p.id}/local-scripts?ok=已登记「{url_quote(doc.title)}」", status_code=303)
+
+
+@app.post("/projects/{project_id}/local-scripts/upload")
+async def local_script_upload(project_id: int, request: Request, db: Session = Depends(get_db),
+                              files: List[UploadFile] = File(default=[]),
+                              path_prefix: str = Form(""), purpose: str = Form("")):
+    me = get_user_optional(request, db)
+    if not is_admin(me):
+        return RedirectResponse("/login", status_code=303)
+    p = db.query(Project).filter(Project.id == project_id).first()
+    if not p:
+        return RedirectResponse(url="/projects?err=项目不存在", status_code=303)
+    prefix = (path_prefix or "").strip().rstrip("/")
+    n, skipped = 0, []
+    for f in files or []:
+        raw = await f.read()
+        if not raw:
+            skipped.append(f.filename or "(无名)")
+            continue
+        if len(raw) > 2 * 1024 * 1024:
+            skipped.append((f.filename or "(无名)") + " 太大(>2MB)")
+            continue
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            text = raw.decode("utf-8", "replace")
+        path = f"{prefix}/{(f.filename or '')}" if prefix else (f.filename or "")
+        path = path.replace("//", "/")
+        _save_local_script(db, p.id, path, text, purpose, name=f.filename or "")
+        n += 1
+    if n:
+        log_message(db, "本机脚本", f"上传登记 {n} 份本机脚本到「{p.name}」（{prefix or '无目录前缀'}）", me)
+        audit(db, me, "上传本机脚本", "project", p.id, f"{n} 份", request)
+        db.commit()
+    tail = f"；跳过 {'、'.join(skipped[:3])}" if skipped else ""
+    if n:
+        url = f"/projects/{p.id}/local-scripts?ok={url_quote(f'已登记 {n} 份脚本' + tail)}"
+    else:
+        url = f"/projects/{p.id}/local-scripts?err={url_quote('没有可登记的文件' + tail)}"
+    return RedirectResponse(url=url, status_code=303)
+
+
+@app.post("/projects/{project_id}/local-scripts/{doc_id}/delete")
+def local_script_delete(project_id: int, doc_id: int, request: Request, db: Session = Depends(get_db)):
+    me = get_user_optional(request, db)
+    if not is_admin(me):
+        return RedirectResponse("/login", status_code=303)
+    d = (db.query(ProjectDoc)
+         .filter(ProjectDoc.id == doc_id, ProjectDoc.project_id == project_id,
+                 ProjectDoc.category == LOCAL_SCRIPT_CAT).first())
+    if not d:
+        return RedirectResponse(url=f"/projects/{project_id}/local-scripts?err=这条登记不存在", status_code=303)
+    title = d.title
+    db.delete(d)
+    log_message(db, "本机脚本", f"删除本机脚本登记「{title}」", me)
+    audit(db, me, "删除本机脚本", "project_doc", doc_id, title, request)
+    db.commit()
+    return RedirectResponse(url=f"/projects/{project_id}/local-scripts?ok=已删除「{url_quote(title)}」", status_code=303)
 
 
 @app.post("/projects/{project_id}/primary")
