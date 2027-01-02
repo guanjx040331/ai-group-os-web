@@ -23,6 +23,7 @@ import csv
 import io
 import json
 import os
+import tempfile
 import secrets
 import time
 
@@ -48,7 +49,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ai as ai_engine
 
 # --------------------------------------------------------------------------- 配置
-APP_VERSION = "v3.40"
+APP_VERSION = "v3.41"
 
 # ---- 派发并发上限：防"点十下发四十次调用"把预算烧穿 ----
 # 同时最多跑几个任务；多出来的排队等前面跑完（不是拒绝，也不是静默丢弃）
@@ -486,6 +487,52 @@ class TokenUsage(Base):
     total_tokens = Column(Integer, default=0)
     estimated = Column(Boolean, default=False)     # 接口没给 usage 时按字符估算，标记出来
     created_at = Column(DateTime, default=datetime.now, index=True)
+
+
+class EngineProfile(Base):
+    """v3.41：引擎画像。每次调用后增量更新，用来算「这个岗位该用哪家、备胎是谁」。
+    全部数字都是从真实调用统计出来的，不写死任何「谁更强」的结论。"""
+    __tablename__ = "engine_profiles"
+    id = Column(Integer, primary_key=True, index=True)
+    engine_name = Column(String, index=True, unique=True)
+    total_calls = Column(Integer, default=0)
+    failed_calls = Column(Integer, default=0)
+    avg_seconds = Column(Float, default=0.0)
+    avg_tokens = Column(Integer, default=0)
+    avg_quality = Column(Float, default=0.0)
+    errors = Column(Text, default="")          # JSON：{"限流": 3, "超时": 1}
+    last_updated = Column(DateTime, default=datetime.now)
+
+
+class AgentProfile(Base):
+    """v3.41：员工档案。一个岗位一行，记录表现与推荐的主备引擎及理由。"""
+    __tablename__ = "agent_profiles"
+    id = Column(Integer, primary_key=True, index=True)
+    agent_id = Column(Integer, index=True)
+    role = Column(String, index=True)
+    total_steps = Column(Integer, default=0)
+    done_steps = Column(Integer, default=0)
+    avg_quality = Column(Float, default=0.0)
+    recent = Column(Text, default="")           # 最近 3 次产出摘要
+    primary_engine = Column(String, default="")
+    primary_reason = Column(Text, default="")
+    backup_engines = Column(Text, default="")   # JSON 列表
+    backup_reasons = Column(Text, default="")   # JSON 字典
+    switch_conditions = Column(Text, default="")
+    last_updated = Column(DateTime, default=datetime.now)
+
+
+class RoleMatchLog(Base):
+    """v3.41：岗位匹配记录。建任务时给了什么推荐、用户有没有采纳，都留痕。"""
+    __tablename__ = "role_match_logs"
+    id = Column(Integer, primary_key=True, index=True)
+    task_id = Column(Integer, index=True)
+    recommended_role = Column(String, default="")
+    recommended_engine = Column(String, default="")
+    match_score = Column(Float, default=0.0)
+    match_reason = Column(Text, default="")
+    accepted = Column(Boolean, default=False)
+    created_at = Column(DateTime, default=datetime.now)
 
 
 class Knowledge(Base):
@@ -944,7 +991,8 @@ def render(title: str, body: str, user: Optional[User] = None, notice: str = "",
         )
         items = list(NAV_ITEMS)
         if is_admin(user):
-            items.append(("/admin/providers", "AI 引擎"))
+            items.append(("/admin/providers", "引擎密钥"))
+            items.append(("/admin/engines", "引擎画像"))
             items.append(("/admin/users", "用户"))
             items.append(("/admin/audit", "操作日志"))
         nav = ""
@@ -1450,6 +1498,16 @@ def sweep_routines(db: Session) -> int:
     return n
 
 
+def _daily_profiles() -> bool:
+    db = SessionLocal()
+    try:
+        return maybe_recompute_daily(db)
+    except Exception:
+        return False
+    finally:
+        db.close()
+
+
 def routine_tick():
     """后台每 ROUTINE_TICK_SEC 秒跑一次：补建到点的单 + 挑出平台自己该算的 + 查未回填。
     返回 (建单数, 需要自执行执行的例程 id 列表)。"""
@@ -1489,6 +1547,8 @@ async def routine_loop():
                 print(f"🗓️  例程：本次建单 {n} 条")
             for rid in exec_ids:                 # v3.10：平台自己算的那些，建单后立刻开跑
                 asyncio.create_task(_exec_routine_async(rid))
+            if await asyncio.to_thread(_daily_profiles):   # v3.41：每天 3 点后重算一次主备引擎
+                print("🧭  画像：已按最新调用数据重算各岗位主备引擎")
         except asyncio.CancelledError:
             raise
         except Exception as e:
@@ -1864,6 +1924,25 @@ async def agents_page(request: Request, db: Session = Depends(get_db)):
             pos = f'自定义 · 参加流水线：插在{("「" + esc(after) + "」之后") if after else "末尾"}，步骤名「{esc(a.step_title or a.name)}」'
         else:
             pos = '自定义 · 不参加流水线（只在讨论模式上黑板）'
+        _pf = db.query(AgentProfile).filter(AgentProfile.agent_id == a.id).first()
+        if _pf and _pf.primary_engine:
+            _bd = _jload(_pf.backup_engines, [])
+            _br = _jload(_pf.backup_reasons, {})
+            _bc = _jload(_pf.switch_conditions, {})
+            _bhtml = "".join(
+                f'<div style="color:#666;font-size:14px">· {esc(ai_engine.SPECS.get(b, {}).get("display", b))}'
+                f'　条件：{esc(_bc.get(b, "主选不可用时自动切换"))}</div>' for b in _bd) or \
+                '<div style="color:#999;font-size:14px">· 当前没有可用的备选（只配了一家引擎）</div>'
+            profile_line = (
+                f'<div style="background:#f7fbff;border-left:3px solid #3498db;padding:8px 10px;margin:6px 0">'
+                f'<div><strong>主选：</strong>{esc(ai_engine.SPECS.get(_pf.primary_engine, {}).get("display", _pf.primary_engine))}'
+                f'<span style="color:#666;font-size:14px">　{esc(_pf.primary_reason or "")}</span></div>'
+                f'{_bhtml}'
+                f'<div style="color:#666;font-size:14px;margin-top:4px">历史：{_pf.done_steps}/{_pf.total_steps} 步完成'
+                f'{"，平均质量 %.0f 分" % _pf.avg_quality if _pf.done_steps else ""}</div></div>')
+        else:
+            profile_line = ('<div style="color:#999;font-size:14px">还没有画像数据（跑过任务或点右上角'
+                            '「重算主备」后出现）</div>')
         edit = ""
         if admin:
             role_input = (f'<p class="muted">角色 <code>{esc(a.role)}</code>（固定岗位，键名不可改，否则历史子任务对不上）</p>'
@@ -1909,6 +1988,7 @@ async def agents_page(request: Request, db: Session = Depends(get_db)):
             {'' if ai_engine.configured(a.provider or '') else '（密钥未配置）'}</p>
           <p class="muted"><strong>能力：</strong>{esc(a.capability_profile or '')}</p>
           <p class="muted">{pos}</p>
+          {profile_line}
           <div class="meta"><span>已完成 {done}</span><span>进行中 {live}</span></div>
           {edit}
         </div>
@@ -1941,9 +2021,75 @@ async def agents_page(request: Request, db: Session = Depends(get_db)):
           </form>
         </div>
         """
+    recalc = (""
+              if not admin else
+              '<form method="post" action="/agents/recompute" style="margin-bottom:14px">'
+              '<button class="btn btn-ghost" style="width:100%">🔄 重算主备引擎与理由（按真实调用数据）</button>'
+              '<p class="muted" style="font-size:13px;margin-top:6px">每天凌晨 3 点后自动算一次；'
+              '手工绑定的引擎优先于自动推荐。</p></form>')
     body = (f'<h2 style="margin-bottom:16px;color:#2c3e50">AI 员工（{db.query(Agent).count()}）</h2>'
-            f'{add_form}{cards}')
+            f'{recalc}{add_form}{cards}')
     return render("AI 员工", body, user, notice_from(request), "/agents")
+
+
+@app.post("/agents/recompute")
+async def agents_recompute(request: Request, db: Session = Depends(get_db)):
+    me = get_user_optional(request, db)
+    if not is_admin(me):
+        return RedirectResponse("/login", status_code=303)
+    n = recompute_profiles(db)
+    audit(db, me, "重算主备引擎", "agent", 0, f"{n} 个岗位", request)
+    db.commit()
+    return RedirectResponse(f"/agents?ok=已重算 {n} 个岗位的主选与备选引擎", status_code=303)
+
+
+@app.get("/admin/engines", response_class=HTMLResponse)
+async def engines_page(request: Request, db: Session = Depends(get_db)):
+    """v3.41：引擎画像页。所有数字来自真实调用记录，没跑过就明说没跑过，不留假数据位。"""
+    user = get_user_optional(request, db)
+    if not is_admin(user):
+        return goto_login()
+    rows = engine_scores(db)
+    rows.sort(key=lambda r: (-r["success"], r["seconds"]))
+    trs = ""
+    for r in rows:
+        calls, fails = r["calls"], r["fails"]
+        disp = ai_engine.SPECS.get(r["engine"], {}).get("display", r["engine"])
+        errs = "、".join(f"{k}×{v}" for k, v in (r["errors"] or {}).items()) or "—"
+        if not calls:
+            stat = '<span style="color:#999">还没有调用记录</span>'
+        else:
+            stat = f'成功率 {r["success"]:.0%}（{calls - fails}/{calls}）'
+        trs += (f'<tr><td><b>{esc(disp)}</b><div style="color:#999;font-size:12px">{esc(r["engine"])}</div></td>'
+                f'<td>{stat}</td>'
+                f'<td>{"%.0f 分" % (r["quality"] * 100) if calls else "—"}</td>'
+                f'<td>{"%.0f 秒" % r["seconds"] if calls else "—"}</td>'
+                f'<td>{r["tokens"] or "—"}</td>'
+                f'<td style="font-size:13px">{esc(errs)}</td></tr>')
+    recent = (db.query(TokenUsage).order_by(TokenUsage.id.desc()).limit(10).all())
+    rec_html = "".join(
+        f'<div style="padding:6px 0;border-top:1px solid #eee;font-size:14px">'
+        f'{t.created_at.strftime("%m-%d %H:%M")}　'
+        f'{esc(ai_engine.SPECS.get(t.engine or "", {}).get("display", t.engine or ""))}　'
+        f'{esc(t.step or "")}　{t.total_tokens} tokens'
+        f'{"（估算）" if t.estimated else ""}</div>' for t in recent) or '<p class="muted">还没有调用记录。</p>'
+    body = f"""
+    <h2 style="margin-bottom:12px;color:#2c3e50">AI 引擎画像</h2>
+    <p class="muted">数字全部来自本机真实调用流水（token_usage）与每次成功/失败记录，不是预设排名。
+      没跑过的引擎显示「还没有调用记录」，按中性分参与排队但不冒充有数据。</p>
+    <div class="card" style="overflow-x:auto">
+      <table style="width:100%;border-collapse:collapse;font-size:14px">
+        <tr style="text-align:left;color:#666">
+          <th style="padding:6px">引擎</th><th style="padding:6px">成功率</th><th style="padding:6px">质量分</th>
+          <th style="padding:6px">平均耗时</th><th style="padding:6px">均耗 tokens</th><th style="padding:6px">常见失败</th>
+        </tr>
+        {trs}
+      </table>
+    </div>
+    <div class="card"><h3 style="margin-bottom:6px">最近 10 次调用</h3>{rec_html}</div>
+    <form method="post" action="/agents/recompute"><button class="btn btn-ghost" style="width:100%">🔄 按当前画像重算各岗位主备引擎</button></form>
+    """
+    return render("AI 引擎画像", body, user, notice_from(request), "/admin/engines")
 
 
 @app.post("/agents/new")
@@ -1967,6 +2113,7 @@ async def agent_create(request: Request, db: Session = Depends(get_db)):
     db.commit()
     audit(db, me, "新增岗位", "agent", a.id, f"{a.name}（{a.role}）", request)
     db.commit()
+    recompute_profiles(db)
     return RedirectResponse(f"/agents?ok=已新增岗位「{a.name}」", status_code=303)
 
 
@@ -2096,6 +2243,12 @@ async def tasks_page(request: Request, db: Session = Depends(get_db)):
 CREATE_BODY = """
 <div class="card">
   <h2>新建任务</h2>
+  __RECOMMEND__
+  <form method="get" action="/tasks/create" style="margin-bottom:12px">
+    <label style="display:block;font-size:14px;color:#666;margin-bottom:6px">不确定该走哪个岗位？先把任务描述贴进来，看系统推荐（不会创建任务）</label>
+    <input name="probe" placeholder="例如：执行工具任务，抓取数据并核对结果" style="width:100%;padding:10px;border:1px solid #ddd;border-radius:8px">
+    <button class="btn btn-ghost" type="submit" style="margin-top:8px">看推荐</button>
+  </form>
   <form method="post" action="/tasks/create">
     <div class="form-group"><label>任务标题</label><input name="title" required maxlength="80" placeholder="一句话说清要做什么"></div>
     <div class="form-group"><label>任务描述</label><textarea name="description" required placeholder="背景、目标、验收标准…"></textarea></div>
@@ -2120,7 +2273,27 @@ async def create_task_page(request: Request, db: Session = Depends(get_db)):
         f'<option value="{p.id}"{" selected" if p.is_primary else ""}>'
         f'{esc(p.name)}{"（主项目）" if p.is_primary else ""}</option>' for p in rows
     ) or '<option value="">（还没有项目，按主项目处理）</option>'
-    body = CREATE_BODY.replace("__PROJECT_OPTIONS__", f'<select name="project_id">{opts}</select>')
+    probe = (request.query_params.get("probe") or "").strip()
+    rec_html = ""
+    if probe:
+        recs = role_recommendations(db, probe, 3)
+        if recs:
+            rows_html = ""
+            for i, r in enumerate(recs):
+                medal = ["🥇 首选", "🥈 备选", "🥉 参考"][i]
+                eng = ai_engine.SPECS.get(r["engine"], {}).get("display", r["engine"]) or "未定"
+                rows_html += (f'<div style="padding:10px 0;border-top:1px solid #eee">'
+                              f'<b>{medal}：{esc(r["name"])}（{esc(r["role"])}）· {esc(eng)}'
+                              f'　匹配度 {r["score"]:.0f}%</b>'
+                              f'<div style="color:#666;font-size:14px;margin-top:4px">{esc(r["reason"])}</div></div>')
+            rec_html = ('<div class="card" style="background:#f7fbff;border-left:4px solid #3498db">'
+                        f'<b>系统推荐岗位</b>（按任务描述关键词 + 该岗位历史质量，不含人工偏好）{rows_html}'
+                        '<div style="color:#999;font-size:13px;margin-top:6px">'
+                        '派发时仍按固定 6 步 + 自定义岗位走，这份推荐只告诉你「这活最像谁的」。</div></div>')
+        else:
+            rec_html = '<div class="card"><b>系统推荐岗位</b><p style="color:#666">还没有可推荐的岗位（先到「AI 员工」页建岗位）。</p></div>'
+    body = (CREATE_BODY.replace("__PROJECT_OPTIONS__", f'<select name="project_id">{opts}</select>')
+            .replace("__RECOMMEND__", rec_html))
     return render("新建任务", body, user, notice_from(request), "/tasks")
 
 
@@ -2151,6 +2324,13 @@ async def create_task(request: Request, db: Session = Depends(get_db)):
     db.commit()
     db.refresh(task)
     log_message(db, "任务创建", f"新任务「{task.title}」已创建，等待派发。", user, task.id)
+    try:                                    # v3.41：建任务时把当时的岗位推荐留痕，事后能复盘推荐准不准
+        for r in role_recommendations(db, f"{title} {description}", 1):
+            db.add(RoleMatchLog(task_id=task.id, recommended_role=r["role"],
+                                recommended_engine=r["engine"] or "", match_score=r["score"],
+                                match_reason=r["reason"][:500]))
+    except Exception:
+        pass
     audit(db, user, "创建任务", "task", task.id, task.title[:60], request)
     db.commit()
     return RedirectResponse(url=f"/tasks/{task.id}?ok=任务已创建", status_code=303)
@@ -2406,6 +2586,8 @@ async def write_task_summary(task_id: int) -> dict:
             return _fail("AI 返回了空内容")
         record_usage(db, task_id=task_id, user_id=task.created_by, engine=actual,
                      step="总结", usage=usage)
+        bump_engine_stat(db, actual, True, tokens=int((usage or {}).get("total_tokens") or 0),
+                         quality=quality_of_text(text, True))
         db.query(Task).filter(Task.id == task_id).update(
             {Task.summary: text[:4000], Task.summary_at: datetime.now(),
              Task.summary_error: None, Task.summary_tries: 0},
@@ -3275,7 +3457,12 @@ async def _run_pipeline_body(task_id: int):
                     prev.append((sub_title, cur.result or ""))
                     continue
                 agent = db.query(Agent).filter(Agent.id == cur.assigned_to).first() if cur.assigned_to else None
-                planned = (agent.provider if agent and agent.provider else None) or "deepseek"
+                _prof = (db.query(AgentProfile).filter(AgentProfile.agent_id == agent.id).first()
+                         if agent else None)
+                # v3.41：岗位没手工绑引擎时，用画像算出来的主选；候选链 = 主选 → 档案里的备选 → 其余已配
+                planned = ((agent.provider if agent and agent.provider else None)
+                           or (_prof.primary_engine if _prof and _prof.primary_engine else None)
+                           or "deepseek")
                 actual, fellback = ai_engine.pick(planned)
                 if not actual:
                     msg = "所有引擎都未配置密钥，无法执行"
@@ -3296,7 +3483,13 @@ async def _run_pipeline_body(task_id: int):
 
                 # v3.38：这一家被限流/5xx/超时，就换下一家已配密钥的引擎接着试，
                 # 不再一次 429 就把整条流水线判死。换过谁、为什么换，全部写进流水与子任务卡片。
-                candidates = [actual] + ai_engine.fallback_candidates(actual)
+                candidates = [actual]
+                _conf = set(ai_engine.any_configured())
+                for _b in [(_jload(_prof.backup_engines, []) if _prof else [])
+                           + ai_engine.fallback_candidates(actual)]:
+                    for _e in _b:
+                        if isinstance(_e, str) and _e in _conf and _e not in candidates:
+                            candidates.append(_e)
                 text, usage, _err = None, {}, ""
                 for ci, cand in enumerate(candidates):
                     cdisp = ai_engine.SPECS.get(cand, {}).get("display", cand)
@@ -3313,10 +3506,15 @@ async def _run_pipeline_body(task_id: int):
                         {SubTask.status: "in_progress", SubTask.started_at: datetime.now(),
                          SubTask.provider: cand}, synchronize_session=False)
                     db.commit()
+                    _t_try = datetime.now()
                     try:
                         usage = {}
                         text = await ai_engine.chat(cand, _prompt, usage_out=usage)
                         actual, display = cand, cdisp
+                        bump_engine_stat(db, cand, True,
+                                         seconds=(datetime.now() - _t_try).total_seconds(),
+                                         tokens=int((usage or {}).get("total_tokens") or 0),
+                                         quality=quality_of_text(text, check_output_format(text)))
                         tip = ("" if ci == 0 else f"（前一家不可用，已自动改用 {cdisp} 完成）")
                         record_usage(db, task_id=task_id, user_id=creator_id, engine=cand, step=sub_title,
                                      usage=usage, cap=FINANCE_MAX_TOKENS if sub_title == "财务审核" else 0)
@@ -3324,6 +3522,9 @@ async def _run_pipeline_body(task_id: int):
                     except Exception as e:
                         _err = (str(e) if isinstance(e, ai_engine.AIError)
                                 else f"{type(e).__name__}: {e}")[:1000]
+                        bump_engine_stat(db, cand, False,
+                                         seconds=(datetime.now() - _t_try).total_seconds(),
+                                         error_type=classify_error(_err))
                         _switch = (isinstance(e, ai_engine.AIError)
                                    and (e.status in ai_engine.RETRY_STATUS or e.status in (0, 408)))
                         if _switch and ci < len(candidates) - 1:
@@ -3336,6 +3537,7 @@ async def _run_pipeline_body(task_id: int):
                         log_message(db, "AI 失败", f"「{sub_title}」调用 {cdisp} 失败：{msg}",
                                     _user(db, creator_id), task_id, sub_id)
                         db.commit()
+                        bump_agent_stat(db, agent, False, note=msg[:60])
                         bump_fail_streak(db, task_id, f"「{sub_title}」{msg}")
                         return
 
@@ -3347,6 +3549,9 @@ async def _run_pipeline_body(task_id: int):
                 log_message(db, "AI 产出", f"「{sub_title}」由 {display} 完成，产出 {len(text)} 字。{tip}",
                             _user(db, creator_id), task_id, sub_id)
                 db.commit()
+                bump_agent_stat(db, agent, True,
+                                quality=quality_of_text(text, check_output_format(text)),
+                                note=(text or "")[:60].replace("\n", " "), engine_used=actual)
                 prev.append((sub_title, text))
                 if sub_title == "检查总结":
                     # v3.40：先按编号 AC 机械核对（第 1 步给的验收标准逐条对上了没有），
@@ -3490,6 +3695,237 @@ def record_usage(db: Session, *, task_id, user_id, engine, step, usage, cap: int
     return total
 
 
+# ---------------------------------------------------------------- v3.41 画像 / 档案 / 匹配
+ROLE_KEYWORDS = {
+    "product_manager": ["需求", "分析", "文档", "验收", "prd", "目标", "场景"],
+    "architect": ["设计", "架构", "方案", "选型", "结构", "分层"],
+    "developer": ["代码", "开发", "实现", "修复", "编写", "脚本", "函数"],
+    "executor": ["执行", "跑", "工具", "数据", "抓取", "计算", "命令", "部署", "核对文件"],
+    "tester": ["测试", "检查", "验收", "核对", "回归", "断言"],
+    "finance": ["成本", "预算", "财务", "费用", "投入", "回报", "佣金"],
+}
+ROLE_WEIGHT = {   # 各岗位看重什么：稳定 > 质量 > 速度（速度只给一点权重，不给它压过前两项）
+    "executor": {"success": 0.45, "quality": 0.35, "speed": 0.20},
+    "tester": {"success": 0.45, "quality": 0.40, "speed": 0.15},
+    "finance": {"success": 0.40, "quality": 0.45, "speed": 0.15},
+    "_default": {"success": 0.40, "quality": 0.40, "speed": 0.20},
+}
+
+
+def _jload(txt, default):
+    try:
+        v = json.loads(txt or "")
+        return v if isinstance(v, (list, dict)) else default
+    except Exception:
+        return default
+
+
+def _jdump(obj) -> str:
+    try:
+        return json.dumps(obj, ensure_ascii=False)
+    except Exception:
+        return ""
+
+
+def quality_of_text(text: str, format_ok=None) -> float:
+    """一步产出的质量代理分：完成且有格式 = 100，完成但格式散 = 80，空 = 0。
+    没有人工评分，就不能假装有；这里只用能观察到的事实。"""
+    t = (text or "").strip()
+    if not t:
+        return 0.0
+    return 100.0 if (format_ok is None or format_ok) else 80.0
+
+
+def bump_engine_stat(db: Session, engine: str, ok: bool, seconds: float = 0.0,
+                     tokens: int = 0, quality: float | None = None, error_type: str = ""):
+    """v3.41：一次调用的结果写进引擎画像（增量均值，不存全量明细）。"""
+    if not engine:
+        return
+    p = db.query(EngineProfile).filter(EngineProfile.engine_name == engine).first()
+    if not p:
+        p = EngineProfile(engine_name=engine)
+        db.add(p)
+        db.flush()
+    p.total_calls = (p.total_calls or 0) + 1
+    if ok:
+        n = (p.total_calls or 1) - (p.failed_calls or 0)      # 这是第几次成功
+        if seconds:
+            p.avg_seconds = ((p.avg_seconds or 0) * (n - 1) + seconds) / n
+        if tokens:
+            p.avg_tokens = int(((p.avg_tokens or 0) * (n - 1) + tokens) / n)
+        if quality is not None:
+            p.avg_quality = ((p.avg_quality or 0) * (n - 1) + quality) / n
+    else:
+        p.failed_calls = (p.failed_calls or 0) + 1
+        errs = _jload(p.errors, {})
+        k = error_type or "其它"
+        errs[k] = int(errs.get(k, 0)) + 1
+        p.errors = _jdump(errs)
+    p.last_updated = datetime.now()
+    db.commit()
+
+
+def bump_agent_stat(db: Session, agent, ok: bool, quality: float = 0.0, note: str = "",
+                    engine_used: str = ""):
+    """v3.41：一步跑完（成功或失败）都记到该岗位的档案里。"""
+    if agent is None:
+        return
+    p = db.query(AgentProfile).filter(AgentProfile.agent_id == agent.id).first()
+    if not p:
+        p = AgentProfile(agent_id=agent.id, role=agent.role or "")
+        db.add(p)
+        db.flush()
+    p.role = agent.role or p.role or ""
+    p.total_steps = (p.total_steps or 0) + 1
+    if ok:
+        n = (p.done_steps or 0) + 1
+        p.avg_quality = ((p.avg_quality or 0) * ((p.done_steps or 0)) + quality) / n
+        p.done_steps = n
+        if note:
+            old = _jload(p.recent, [])
+            old.insert(0, {"t": now_bj().strftime("%m-%d %H:%M"), "engine": engine_used,
+                           "note": note[:120]})
+            p.recent = _jdump(old[:3])
+    p.last_updated = datetime.now()
+    db.commit()
+
+
+def engine_scores(db: Session) -> list:
+    """按「稳定 / 质量 / 速度」给已配密钥的引擎打分。没跑过的引擎按中性 0.55 起算，
+    不让它因为「没数据」被永久压死，也不让它盖过有真实数据的老引擎。"""
+    configured = set(ai_engine.any_configured())
+    out = []
+    for name in ai_engine.FALLBACK_ORDER:
+        if name not in configured:
+            continue
+        p = db.query(EngineProfile).filter(EngineProfile.engine_name == name).first()
+        calls = (p.total_calls or 0) if p else 0
+        fails = (p.failed_calls or 0) if p else 0
+        success = ((calls - fails) / calls) if calls else 0.55
+        quality = ((p.avg_quality or 0) / 100.0) if (p and p.avg_quality) else 0.55
+        secs = (p.avg_seconds or 30.0) if p else 30.0
+        speed = 1.0 / (1.0 + secs / 30.0)
+        tokens = (p.avg_tokens or 0) if p else 0
+        out.append({"engine": name, "calls": calls, "fails": fails, "success": success,
+                    "quality": quality, "seconds": secs, "speed": speed, "tokens": tokens,
+                    "errors": _jload(p.errors, {}) if p else {}})
+    return out
+
+
+def _score_for_role(row: dict, role: str) -> float:
+    w = ROLE_WEIGHT.get(role, ROLE_WEIGHT["_default"])
+    return (row["success"] * w["success"] + row["quality"] * w["quality"]
+            + row["speed"] * w["speed"]) * 100
+
+
+def _reason_of(row: dict) -> str:
+    bits = []
+    if row["calls"]:
+        bits.append(f"成功率 {row['success']:.0%}（{row['calls'] - row['fails']}/{row['calls']}）")
+        if row["seconds"]:
+            bits.append(f"平均 {row['seconds']:.0f} 秒")
+        if row["avg_tokens"] if False else row["tokens"]:
+            bits.append(f"均耗 {row['tokens']} tokens")
+    else:
+        bits.append("还没有调用记录，按中性分参与排队")
+    return "；".join(bits)
+
+
+def switch_condition_for(backup: str, primary: str) -> str:
+    return f"{ai_engine.SPECS.get(primary, {}).get('display', primary)} 限流(429)/超时/5xx 时自动切换"
+
+
+def recommend_engines(db: Session, role: str, forced: str = "") -> dict:
+    """给一个岗位算出主选 + 至多两个备选，全部带理由。forced=手工绑定，优先级最高。"""
+    rows = engine_scores(db)
+    if not rows:
+        return {"primary": "", "reason": "还没有配置任何引擎", "backups": [], "reasons": {}, "conds": {}}
+    for r in rows:
+        r["score"] = _score_for_role(r, role)
+    rows.sort(key=lambda x: (-x["score"], x["tokens"] or 10 ** 9))
+    if forced and any(r["engine"] == forced for r in rows):
+        rows.sort(key=lambda x: 0 if x["engine"] == forced else 1)
+    primary = rows[0]
+    backups = rows[1:3]
+    return {"primary": primary["engine"],
+            "reason": ("手工绑定；" if forced and forced == primary["engine"] else "") + _reason_of(primary),
+            "backups": [b["engine"] for b in backups],
+            "reasons": {b["engine"]: _reason_of(b) for b in backups},
+            "conds": {b["engine"]: switch_condition_for(b["engine"], primary["engine"]) for b in backups}}
+
+
+def recompute_profiles(db: Session) -> int:
+    """重算所有岗位的主备引擎与理由。每日自动一次，也可以管理员手动点。"""
+    n = 0
+    for a in db.query(Agent).filter(Agent.status == "active").all():
+        rec = recommend_engines(db, a.role or "", forced=(a.provider or ""))
+        p = db.query(AgentProfile).filter(AgentProfile.agent_id == a.id).first()
+        if not p:
+            p = AgentProfile(agent_id=a.id, role=a.role or "")
+            db.add(p)
+        p.role = a.role or ""
+        p.primary_engine = rec["primary"]
+        p.primary_reason = rec["reason"]
+        p.backup_engines = _jdump(rec["backups"])
+        p.backup_reasons = _jdump(rec["reasons"])
+        p.switch_conditions = _jdump(rec["conds"])
+        p.last_updated = datetime.now()
+        n += 1
+    db.commit()
+    return n
+
+
+def _extract_keywords(text: str) -> list:
+    t = (text or "").lower()
+    words = {w for ws in ROLE_KEYWORDS.values() for w in ws}
+    return [k for k in words if k.lower() in t]
+
+
+def role_recommendations(db: Session, text: str, limit: int = 3) -> list:
+    """按任务描述推荐岗位：关键词命中占 6 成，历史质量占 4 成（没有历史就按 0.6 中性算）。"""
+    kws = _extract_keywords(text)
+    out = []
+    for a in db.query(Agent).filter(Agent.status == "active").all():
+        role = a.role or ""
+        words = ROLE_KEYWORDS.get(role, [])
+        matched = [k for k in kws if k in words]
+        kw_score = (len(matched) / len(words) * 100) if words else 0.0
+        p = db.query(AgentProfile).filter(AgentProfile.agent_id == a.id).first()
+        hist = ((p.avg_quality if p and p.avg_quality else 60.0)) / 100.0
+        score = round(kw_score * 0.6 + hist * 100 * 0.4, 1)
+        bits = []
+        if matched:
+            bits.append("任务含关键词：" + "、".join(matched[:4]))
+        if p and p.done_steps:
+            bits.append(f"历史质量 {p.avg_quality:.0f} 分（{p.done_steps}/{p.total_steps} 步完成）")
+        else:
+            bits.append("暂无历史记录")
+        eng = (p.primary_engine if p and p.primary_engine else (a.provider or ""))
+        out.append({"role": role, "name": a.name, "score": score,
+                    "reason": "；".join(bits), "engine": eng})
+    out.sort(key=lambda x: -x["score"])
+    return out[:limit]
+
+
+def maybe_recompute_daily(db: Session) -> bool:
+    """每天凌晨 3 点后重算一次；同一天只跑一遍。只在例程调度里顺带调用。"""
+    if now_bj().hour < 3:
+        return False
+    marker = os.path.join(tempfile.gettempdir(), "aigos_profile_stamp")   # 放临时目录，别污染仓库
+    today = now_bj().strftime("%Y-%m-%d")
+    try:
+        if open(marker, encoding="utf-8").read().strip() == today:
+            return False
+    except Exception:
+        pass
+    try:
+        recompute_profiles(db)
+        open(marker, "w", encoding="utf-8").write(today)
+    except Exception:
+        return False
+    return True
+
+
 def bump_fail_streak(db: Session, task_id: int, reason: str = "") -> None:
     """v3.11 熔断：失败一次 +1，达到阈值就开闸，禁止继续自动跑。"""
     t = db.query(Task).filter(Task.id == task_id).first()
@@ -3603,6 +4039,8 @@ async def _discuss_once(db_factory, task_id: int, role: str, stage: str, round_n
         cap = FINANCE_MAX_TOKENS if role == "finance" else 0
         record_usage(db, task_id=task_id, user_id=None, engine=actual,
                      step=f"讨论·{stage}·{_role_display(role)}", usage=usage, cap=cap)
+        bump_engine_stat(db, actual, True, tokens=int((usage or {}).get("total_tokens") or 0),
+                         quality=quality_of_text(text, True))
         return {"role": role, "ok": True, "text": text, "engine": actual, "fellback": fellback,
                 "usage": usage}
     finally:
