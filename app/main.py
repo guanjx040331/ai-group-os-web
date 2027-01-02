@@ -49,7 +49,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ai as ai_engine
 
 # --------------------------------------------------------------------------- 配置
-APP_VERSION = "v3.48"
+APP_VERSION = "v3.49"
 
 # ---- 派发并发上限：防"点十下发四十次调用"把预算烧穿 ----
 # 同时最多跑几个任务；多出来的排队等前面跑完（不是拒绝，也不是静默丢弃）
@@ -6506,8 +6506,18 @@ def _preset_options() -> str:
 
 
 def _doc_options() -> str:
-    return "".join(f'<option value="{esc(v["doc"])}">{esc(v["display"])} 文档</option>'
+    return "".join(f'<option value="{esc(v["doc"])}">{esc(v["display"])} 文档 · {esc(v["doc"])}</option>'
                    for v in SERVICE_PRESETS.values())
+
+
+DOC_JS = """
+<script>
+function fillDoc(sel) {
+  var box = document.getElementById('docUrl');
+  if (box && sel.value) box.value = sel.value;
+}
+</script>
+"""
 
 
 PRESET_JS = """
@@ -6751,12 +6761,17 @@ async def admin_ai_radar(request: Request, db: Session = Depends(get_db)):
 
     add_box = """
 <div class="card"><h3>登记一个候选</h3>
-<p class="muted">名称和文档地址是必填；文档地址填厂商的「API / 开发者文档」页，平台会去抓正文。</p>
+<p class="muted">只有「名称」必填。文档地址可以不填——填了平台会去读文档自动提出接口地址和模型；
+不填就跳过解析，后面在「接入这一家」里用「常见服务一键预置」直接选厂商，一样能接上。</p>
 <form method="post" action="/admin/ai-radar/add">
   <p><label>名称<br><input name="name" style="width:100%" placeholder="Cursor"></label></p>
   <p><label>厂商（选填）<br><input name="vendor" style="width:100%" placeholder="Anysphere"></label></p>
-  <p><label>文档地址<br><input name="doc_url" list="docPresets" style="width:100%" placeholder="https://cursor.com/docs/api"></label>
-  <datalist id="docPresets">__DOC_OPTIONS__</datalist></p>
+  <p><label>常用文档（点这里选，手机上不用打字）<br>
+  <select onchange="fillDoc(this)" style="width:100%">
+    <option value="">（自己填下面的地址）</option>
+    __DOC_OPTIONS__
+  </select></label></p>
+  <p><label>文档地址<br><input name="doc_url" id="docUrl" style="width:100%" placeholder="https://cursor.com/docs/api"></label></p>
   <p><label>备注（选填，为什么想接它）<br><input name="notes" style="width:100%" placeholder="听说代码能力强"></label></p>
   <button class="btn" type="submit">加入雷达</button>
 </form></div>
@@ -6765,7 +6780,7 @@ async def admin_ai_radar(request: Request, db: Session = Depends(get_db)):
     body = (f'<h2>AI 雷达 / 自主接入</h2>'
             f'<p class="muted">平台自己读文档、自己注册、自己验证；密钥加密入库，页面不回显明文。</p>'
             f'{add_box.replace("__DOC_OPTIONS__", _doc_options())}'
-            f'{cand_box}{prov_box}{RADAR_HELP}{log_box}{PRESET_JS}')
+            f'{cand_box}{prov_box}{RADAR_HELP}{log_box}{PRESET_JS}{DOC_JS}')
     return HTMLResponse(render("AI 雷达", body, me, notice_from(request), "/admin/ai-radar",
                                unread=unread_count(db, me)))
 

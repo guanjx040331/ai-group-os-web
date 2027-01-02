@@ -682,7 +682,11 @@ def main():
           "<details>" in page and "手机上默认收起" in page)
     check("接入表单有常见服务预置下拉", "常见服务一键预置" in page and "applyPreset" in page)
     check("预置含 OpenRouter 与真实 base_url", "openrouter.ai/api/v1" in page)
-    check("文档地址有常用文档可选", 'list="docPresets"' in page and "https://openrouter.ai/docs/quickstart" in page)
+    # v3.49：datalist 在安卓上点了没反应，改成真下拉 + JS 回填
+    check("文档地址改成真下拉（不用 dartalist）", "常用文档" in page and "fillDoc" in page and "datalist" not in page)
+    check("下拉里是真实文档地址", "https://openrouter.ai/docs/quickstart" in page)
+    r = admin.post("/admin/ai-radar/add", data={"name": "只填名字"}, follow_redirects=True)
+    check("只填名字也能登记（文档地址非必填）", r.status_code == 200 and "只填名字" in r.text, r.status_code)
     r = admin.post("/admin/ai-radar/1/integrate", data={
         "engine_name": "accvendor", "display": "验收厂商",
         "base_url": "https://api.example.com/v1", "model": "acc-model",
