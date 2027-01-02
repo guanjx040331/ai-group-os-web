@@ -3847,8 +3847,15 @@ def recommend_engines(db: Session, role: str, forced: str = "") -> dict:
         rows.sort(key=lambda x: 0 if x["engine"] == forced else 1)
     primary = rows[0]
     backups = rows[1:3]
+    _reason = ("手工绑定；" if forced and forced == primary["engine"] else "") + _reason_of(primary)
+    if forced and forced == primary["engine"]:
+        _best = max([r for r in rows if r["engine"] != forced], key=lambda x: x["score"], default=None)
+        if _best and _best["score"] > primary["score"]:
+            # 手工选的不等于数据最优：把差距摊开写，让人自己决定要不要改
+            _reason += (f"。注意：按当前数据 {ai_engine.SPECS.get(_best['engine'], {}).get('display', _best['engine'])}"
+                        f" 得分更高（{_best['score']:.0f} vs {primary['score']:.0f}），要换可在下方编辑里改引擎")
     return {"primary": primary["engine"],
-            "reason": ("手工绑定；" if forced and forced == primary["engine"] else "") + _reason_of(primary),
+            "reason": _reason,
             "backups": [b["engine"] for b in backups],
             "reasons": {b["engine"]: _reason_of(b) for b in backups},
             "conds": {b["engine"]: switch_condition_for(b["engine"], primary["engine"]) for b in backups}}
