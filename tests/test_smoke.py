@@ -674,6 +674,15 @@ def main():
     check("登记候选返回 303", r.status_code == 303, r.status_code)
     r = admin.get("/admin/ai-radar")
     check("候选出现在雷达里", "验收厂商" in r.text and "待评估" in r.text)
+    # v3.48：手机上先看到表单位置，说明卡收到最后并默认折叠
+    page = r.text
+    check("登记表单排在候选表之前（手机不用先翻长说明）",
+          page.find("登记一个候选") < page.find("AI 雷达 · 候选") < page.find("这份功能能做到什么"))
+    check("说明卡默认收起（details/summary）",
+          "<details>" in page and "手机上默认收起" in page)
+    check("接入表单有常见服务预置下拉", "常见服务一键预置" in page and "applyPreset" in page)
+    check("预置含 OpenRouter 与真实 base_url", "openrouter.ai/api/v1" in page)
+    check("文档地址有常用文档可选", 'list="docPresets"' in page and "https://openrouter.ai/docs/quickstart" in page)
     r = admin.post("/admin/ai-radar/1/integrate", data={
         "engine_name": "accvendor", "display": "验收厂商",
         "base_url": "https://api.example.com/v1", "model": "acc-model",

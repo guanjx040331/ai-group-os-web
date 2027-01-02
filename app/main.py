@@ -49,7 +49,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ai as ai_engine
 
 # --------------------------------------------------------------------------- 配置
-APP_VERSION = "v3.47"
+APP_VERSION = "v3.48"
 
 # ---- 派发并发上限：防"点十下发四十次调用"把预算烧穿 ----
 # 同时最多跑几个任务；多出来的排队等前面跑完（不是拒绝，也不是静默丢弃）
@@ -6442,7 +6442,9 @@ async def admin_test_provider(name: str, request: Request, db: Session = Depends
 # --------------------------------------------------------------------------- v3.47 自主接入
 RADAR_HELP = """
 <div class="card" style="border-left:4px solid #6366f1">
-  <h3>平台自主接入 AI：能做到哪一步</h3>
+  <details>
+  <summary style="cursor:pointer;font-weight:700;color:#2c3e50">
+    这份功能能做到什么、做不到什么（点开看，手机上默认收起）</summary>
   <p class="muted">这一版接的是「<b>OpenAI 兼容协议</b>」的服务——市面上绝大多数新 AI（Cursor、Replit、
   各类中转网关、自建 Ollama、公司内网）都按这个协议给接口，所以不用为每家写一个适配器。</p>
   <table class="table" style="margin-top:6px">
@@ -6465,7 +6467,60 @@ RADAR_HELP = """
     <tr><td>自动申请免费额度</td>
         <td class="muted">申请要过人家的注册和验证码，平台替不了。</td></tr>
   </table>
+  </details>
 </div>
+"""
+
+# v3.48：手机端手打 base_url 太长，给一份「常见服务预置」，选一下就填好四个格子。
+SERVICE_PRESETS = {
+    "openrouter": {"display": "OpenRouter", "engine": "openrouter",
+                   "base": "https://openrouter.ai/api/v1",
+                   "model": "~anthropic/claude-sonnet-latest",
+                   "doc": "https://openrouter.ai/docs/quickstart"},
+    "deepseek": {"display": "DeepSeek", "engine": "deepseek",
+                 "base": "https://api.deepseek.com/v1", "model": "deepseek-chat",
+                 "doc": "https://platform.deepseek.com/api-docs"},
+    "kimi": {"display": "Kimi", "engine": "kimi",
+             "base": "https://api.moonshot.cn/v1", "model": "kimi-k2.6",
+             "doc": "https://platform.moonshot.cn/docs"},
+    "qwen": {"display": "通义千问", "engine": "qwen",
+             "base": "https://dashscope.aliyuncs.com/compatible-mode/v1", "model": "qwen-turbo",
+             "doc": "https://help.aliyun.com/zh/model-studio/"},
+    "siliconflow": {"display": "硅基流动", "engine": "siliconflow",
+                    "base": "https://api.siliconflow.cn/v1",
+                    "model": "deepseek-ai/DeepSeek-V4-Flash",
+                    "doc": "https://docs.siliconflow.cn/"},
+    "groq": {"display": "Groq", "engine": "groq", "base": "https://api.groq.com/openai/v1",
+             "model": "openai/gpt-oss-120b", "doc": "https://console.groq.com/docs"},
+}
+def _preset_options() -> str:
+    """预置下拉的 option。单独拼，别在 f-string 里塞带引号的 JSON（旧 Python 会语法报错）。"""
+    out = ""
+    for key, v in SERVICE_PRESETS.items():
+        payload = json.dumps({"display": v["display"], "engine": v["engine"],
+                              "base": v["base"], "model": v["model"]}, ensure_ascii=False)
+        payload = payload.replace("'", "&#39;")
+        out += ('<option value=\'' + payload + '\'>' + esc(v["display"]) + " — "
+                + esc(v["base"]) + "</option>")
+    return out
+
+
+def _doc_options() -> str:
+    return "".join(f'<option value="{esc(v["doc"])}">{esc(v["display"])} 文档</option>'
+                   for v in SERVICE_PRESETS.values())
+
+
+PRESET_JS = """
+<script>
+function applyPreset(sel) {
+  var f = sel.closest('form'); if (!f) return;
+  var p = JSON.parse(sel.value || '{}');
+  ['engine_name','display','base_url','model'].forEach(function (k) {
+    var key = {engine_name:'engine',display:'display',base_url:'base',model:'model'}[k];
+    if (f.elements[k] && p[key]) f.elements[k].value = p[key];
+  });
+}
+</script>
 """
 
 
@@ -6600,6 +6655,11 @@ async def admin_ai_radar(request: Request, db: Session = Depends(get_db)):
                     f'<form method="post" action="/admin/ai-radar/{c.id}/integrate" style="margin-top:8px">'
                     f'<p class="muted" style="font-size:12px">只支持 OpenAI 兼容端点：接口地址填到 /v1 为止'
                     f'（脚本会自动拼 /chat/completions）。</p>'
+                    f'<p><label>常见服务一键预置（省得手机上打长地址）<br>'
+                    f'<select onchange="applyPreset(this)" style="width:100%">'
+                    f'<option value="">（不预置，自己填）</option>'
+                    f'{_preset_options()}'
+                    f'</select></label></p>'
                     f'<p><label>引擎名（小写英文，主备池里显示这个名字）<br>'
                     f'<input name="engine_name" style="width:100%" value="{esc(prefill["engine_name"])}" '
                     f'placeholder="cursor"></label></p>'
@@ -6695,7 +6755,8 @@ async def admin_ai_radar(request: Request, db: Session = Depends(get_db)):
 <form method="post" action="/admin/ai-radar/add">
   <p><label>名称<br><input name="name" style="width:100%" placeholder="Cursor"></label></p>
   <p><label>厂商（选填）<br><input name="vendor" style="width:100%" placeholder="Anysphere"></label></p>
-  <p><label>文档地址<br><input name="doc_url" style="width:100%" placeholder="https://cursor.com/docs/api"></label></p>
+  <p><label>文档地址<br><input name="doc_url" list="docPresets" style="width:100%" placeholder="https://cursor.com/docs/api"></label>
+  <datalist id="docPresets">__DOC_OPTIONS__</datalist></p>
   <p><label>备注（选填，为什么想接它）<br><input name="notes" style="width:100%" placeholder="听说代码能力强"></label></p>
   <button class="btn" type="submit">加入雷达</button>
 </form></div>
@@ -6703,7 +6764,8 @@ async def admin_ai_radar(request: Request, db: Session = Depends(get_db)):
 
     body = (f'<h2>AI 雷达 / 自主接入</h2>'
             f'<p class="muted">平台自己读文档、自己注册、自己验证；密钥加密入库，页面不回显明文。</p>'
-            f'{RADAR_HELP}{add_box}{cand_box}{prov_box}{log_box}')
+            f'{add_box.replace("__DOC_OPTIONS__", _doc_options())}'
+            f'{cand_box}{prov_box}{RADAR_HELP}{log_box}{PRESET_JS}')
     return HTMLResponse(render("AI 雷达", body, me, notice_from(request), "/admin/ai-radar",
                                unread=unread_count(db, me)))
 
