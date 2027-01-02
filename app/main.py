@@ -49,7 +49,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ai as ai_engine
 
 # --------------------------------------------------------------------------- 配置
-APP_VERSION = "v3.51"
+APP_VERSION = "v3.52"
 
 # ---- 派发并发上限：防"点十下发四十次调用"把预算烧穿 ----
 # 同时最多跑几个任务；多出来的排队等前面跑完（不是拒绝，也不是静默丢弃）
@@ -1374,6 +1374,9 @@ def apply_routine_report(db: Session, r: Routine, status: str, summary: str, aso
     log_message(db, "作业回填", f"{r.name}：{'OK' if st == 'ok' else 'FAIL'}｜{(summary or '')[:160]}",
                 None, task.id if task else None)
     db.commit()
+    if task and _settle_task_to_project(db, task):
+        log_message(db, "任务沉淀", f"例程「{r.name}」的回填已沉淀到项目资料（task:{task.id}）。", None, task.id)
+        db.commit()
     return task
 
 
@@ -2426,6 +2429,40 @@ def build_task_result(db: Session, task: Task) -> str:
     return "\n\n".join(parts)
 
 
+TASK_OUT_CAT = "任务产出"          # v3.52：任务跑完自动沉淀到项目资料，给下个任务当真材料
+
+
+def _settle_task_to_project(db: Session, task) -> bool:
+    """v3.52（补 P0 衔接缺口）：任务完成把结论沉淀成项目资料。
+    幂等：同一任务固定 path=task:<id>，重复调用只更新那一条，不会堆出一堆重复档。
+    """
+    if not task or not task.project_id:
+        return False
+    body = (task.result or "").strip()
+    if not body:
+        return False
+    path = "task:%d" % task.id
+    try:
+        doc = (db.query(ProjectDoc)
+               .filter(ProjectDoc.project_id == task.project_id, ProjectDoc.path == path).first())
+        if not doc:
+            doc = ProjectDoc(project_id=task.project_id, category=TASK_OUT_CAT, path=path)
+            db.add(doc)
+        doc.title = ("任务产出 · " + (task.title or ""))[:200]
+        doc.ext = "md"
+        doc.excerpt = body[:8000]
+        doc.size = len(body)
+        doc.created_at = datetime.now()
+        db.flush()
+        return True
+    except Exception as e:                     # 沉淀失败不能影响任务本身，留痕即可
+        db.rollback()
+        log_message(db, "任务沉淀", f"任务「{(task.title or '')[:30]}」沉淀项目资料失败：{str(e)[:120]}",
+                    None, task.id)
+        db.commit()
+        return False
+
+
 def _maybe_complete_task(db: Session, task: Task, user: User):
     subs = _subtask_sequence(db, task.id)
     if not subs:
@@ -2438,6 +2475,10 @@ def _maybe_complete_task(db: Session, task: Task, user: User):
                     f"任务「{task.title}」的 {len(subs)} 个子任务全部完成，已自动汇总任务结果并归档。",
                     user, task.id)
         db.commit()
+        if _settle_task_to_project(db, task):
+            log_message(db, "任务沉淀", f"任务「{task.title}」的结论已沉淀到项目资料（task:{task.id}）。",
+                        user, task.id)
+            db.commit()
 
 
 # --------------------------------------------------------------------------- v3.24 失败分类与格式校验
@@ -3006,6 +3047,30 @@ def share_view(token: str, db: Session = Depends(get_db)):
     return HTMLResponse(_share_page_html(task, _subtask_sequence(db, task.id)))
 
 
+@app.post("/tasks/{task_id}/settle")
+async def task_settle(task_id: int, request: Request, db: Session = Depends(get_db)):
+    """v3.52：手动把已完成的结论沉淀进项目资料（幂等，重复点不会重复建）。"""
+    user = get_user_optional(request, db)
+    if not user:
+        return goto_login()
+    task = db.query(Task).filter(Task.id == task_id).first()
+    if not task:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    if not can_access(user, task):
+        return RedirectResponse(url="/tasks?err=无权操作该任务", status_code=303)
+    if not task.project_id:
+        return RedirectResponse(url=f"/tasks/{task_id}?err=这个任务没挂项目，无处沉淀", status_code=303)
+    if task.status != "completed":
+        return RedirectResponse(url=f"/tasks/{task_id}?err=还没跑完，跑完再沉淀", status_code=303)
+    if _settle_task_to_project(db, task):
+        log_message(db, "任务沉淀", f"任务「{(task.title or '')[:40]}」已被 {user.username} 手动沉淀到项目资料。",
+                    user, task.id)
+        audit(db, user, "沉淀任务产出", "project_doc", task.project_id, f"task:{task.id}", request)
+        db.commit()
+        return RedirectResponse(url=f"/tasks/{task_id}?ok=已沉淀到项目资料", status_code=303)
+    return RedirectResponse(url=f"/tasks/{task_id}?err=这条任务还没有结论正文，没有可沉淀的内容", status_code=303)
+
+
 @app.get("/tasks/{task_id}", response_class=HTMLResponse)
 async def task_detail(request: Request, task_id: int, db: Session = Depends(get_db)):
     user = get_user_optional(request, db)
@@ -3319,6 +3384,22 @@ async def task_detail(request: Request, task_id: int, db: Session = Depends(get_
 })();
 </script>"""
 
+    # v3.52：任务页显示沉淀状态；老任务没赶上自动沉淀的，这里一键补
+    settle_block = ""
+    if task.status == "completed" and task.project_id:
+        _sd = (db.query(ProjectDoc).filter(ProjectDoc.project_id == task.project_id,
+                                           ProjectDoc.path == "task:%d" % task.id).first())
+        if _sd:
+            settle_block = (f'<p class="muted" style="margin:8px 0 0">📚 已沉淀到项目资料：'
+                            f'<a href="/projects/{task.project_id}">{esc(_sd.title)}</a>'
+                            f'（{_sd.size or 0} 字，下个任务会把它当历史结论带上）</p>')
+        else:
+            settle_block = (f'<form method="post" action="/tasks/{task.id}/settle" style="margin:8px 0 0">'
+                            f'<button class="btn btn-ghost btn-sm">📚 沉淀到项目资料</button></form>')
+    elif task.status == "completed":
+        settle_block = ('<p class="muted" style="margin:8px 0 0">这个任务没挂项目，'
+                        '结论不沉淀（只有挂在项目下的任务才会写进项目资料）。</p>')
+
     body = f"""
     <div class="card">
       <div class="row"><h2>{esc(task.title)}</h2>
@@ -3329,6 +3410,7 @@ async def task_detail(request: Request, task_id: int, db: Session = Depends(get_
         <span>失败 {sum(1 for s in subs if s.status == "failed")}</span><span>耗时 {_duration_text(task)}</span>
         <span>{_task_project_chip(db, task)}</span>
         <span>创建 {task.created_at.strftime('%Y-%m-%d %H:%M')}</span></div>
+      {settle_block}
       {action_block}
       <div style="margin-top:10px">{reset_block}{rebuild_block}
         <button class="btn btn-red btn-sm" onclick="delTask()">🗑️ 删除任务</button>
@@ -3814,7 +3896,8 @@ def _real_materials(db: Session, task, sub_title: str, limit: int = 3):
     p = _project_of_task(db, task)
     if p:
         docs = (db.query(ProjectDoc).filter(ProjectDoc.project_id == p.id,
-                                            ProjectDoc.category != LOCAL_SCRIPT_CAT)
+                                            ProjectDoc.category != LOCAL_SCRIPT_CAT,
+                                            ProjectDoc.category != TASK_OUT_CAT)
                 .order_by(ProjectDoc.created_at.desc()).limit(8).all())
         stat["docs"] = len(docs)
         if docs:
@@ -3838,6 +3921,19 @@ def _real_materials(db: Session, task, sub_title: str, limit: int = 3):
             parts.append("【这个项目踩过的坑 / 已知事实】\n" + "\n".join(
                 f"- {k.title}（来源 {k.source}）：{(k.content or '')[:140]}" for k in kn))
 
+        # v3.52：任务产出档案单独一段 —— 跑过的结论不许再当「没材料」重新编一遍
+        outs = (db.query(ProjectDoc).filter(ProjectDoc.project_id == p.id,
+                                           ProjectDoc.category == TASK_OUT_CAT)
+                .order_by(ProjectDoc.created_at.desc()).limit(5).all())
+        stat["taskouts"] = len(outs)
+        if outs:
+            lines = []
+            for d in outs:
+                head = (d.excerpt or "").strip().replace("\n", " ")[:90]
+                lines.append(f"- {d.title}（{d.path}）：{head}")
+            parts.append("【本项目已沉淀的任务产出（平台自动存档，可以按标题引用结论；"
+                         "它们是历史结论，不等于今天的现状）】\n" + "\n".join(lines))
+
         # v3.46：本机脚本单独一段 —— 这些正文是用户自己贴/传上来的，第 4 步能真引用
         scripts = _local_scripts(db, p.id)[:6]
         stat["scripts"] = len(scripts)
@@ -3859,7 +3955,19 @@ def _real_materials(db: Session, task, sub_title: str, limit: int = 3):
                  SubTask.task_id != task.id, SubTask.result != ""))
     if p:
         q = q.filter(Task.project_id == p.id)
-    rows = q.order_by(SubTask.id.desc()).limit(limit).all()
+    # v3.52（补选项 C）：同一步骤的历史产出可能几十条，只取最近 3 条常常和今天这条任务无关。
+    # 先取最近 12 条，按标题关键词重合度排队，重合度全为 0 时退回「最近优先」（原行为不变）。
+    pool = q.order_by(SubTask.id.desc()).limit(12).all()
+    kw = {w for w in re.findall(r"[\u4e00-\u9fa5A-Za-z0-9]{2,}", (task.title or ""))}
+    if len(pool) > limit and kw:
+        def _score(pair):
+            tk = pair[1]
+            hit = len(kw & set(re.findall(r"[\u4e00-\u9fa5A-Za-z0-9]{2,}", (tk.title or ""))))
+            return (-hit, -tk.id)
+        ranked = sorted(pool, key=_score)
+        rows = ranked[:limit] if any(_score(x)[0] for x in pool) else pool[:limit]
+    else:
+        rows = pool[:limit]
     stat["history"] = len(rows)
     if rows:
         blocks = []
@@ -4437,6 +4545,9 @@ async def _run_discussion_body(task_id: int):
             t.status = "completed"
             t.completed_at = datetime.now()
             t.result = verdict
+            db.commit()
+        if t:
+            _settle_task_to_project(db, t)
             db.commit()
         # 讨论定稿后的总结同样交回 run_discussion 收尾时再写
     finally:
@@ -6202,6 +6313,9 @@ async def set_task_status(task_id: int, request: Request, db: Session = Depends(
                 user, task_id)
     audit(db, user, "改任务状态", "task", task_id, TASK_STATUS_TEXT[want], request)
     db.commit()
+    if want == "completed":
+        _settle_task_to_project(db, task)
+        db.commit()
     return RedirectResponse(url=f"/board?ok=已标为{TASK_STATUS_TEXT[want]}", status_code=303)
 
 

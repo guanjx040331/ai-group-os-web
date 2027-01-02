@@ -771,6 +771,30 @@ def main():
     r = admin.post("/admin/ai-radar/bulk", data={"lines": "\n\n"})
     check("空批次被挡", "err=" in r.headers.get("location", ""))
 
+    # ---------- v3.52 任务完成自动沉淀项目资料（补 P0 衔接缺口） ----------
+    print("[18d] 任务产出 → 项目资料沉淀")
+    pid, n_before = 0, 0
+    for cand in re.findall(r'href="/projects/(\d+)"', admin.get("/projects").text):
+        pg = admin.get(f"/projects/{cand}").text
+        m = re.search(r"任务产出（(\d+)）", pg)
+        if m and int(m.group(1)) > 0:
+            pid, n_before = int(cand), int(m.group(1))
+            break
+    check("项目页出现「任务产出」分组（跑完自动沉淀）", n_before > 0, (pid, n_before))
+
+    tid = 0
+    for cand in re.findall(r'href="/tasks/(\d+)"', admin.get("/tasks").text):
+        tp = admin.get(f"/tasks/{cand}").text
+        if "已沉淀到项目资料" in tp:
+            tid = int(cand)
+            break
+    check("已完成任务页显示已沉淀状态", tid > 0, tid)
+    r = admin.post(f"/tasks/{tid}/settle")
+    check("手动补沉淀返回 303", r.status_code == 303, r.status_code)
+    m3 = re.search(r"任务产出（(\d+)）", admin.get(f"/projects/{pid}").text)
+    n_after = int(m3.group(1)) if m3 else -1
+    check("重复沉淀不重复建（幂等）", n_after == n_before, (n_before, n_after))
+
     # ---------- 清理 ----------
     print("[19] 清理与退出")
     r = admin.post(f"/tasks/{task_id}/delete")
