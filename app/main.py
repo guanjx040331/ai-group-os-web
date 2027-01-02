@@ -49,7 +49,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ai as ai_engine
 
 # --------------------------------------------------------------------------- 配置
-APP_VERSION = "v3.41"
+APP_VERSION = "v3.42"
 
 # ---- 派发并发上限：防"点十下发四十次调用"把预算烧穿 ----
 # 同时最多跑几个任务；多出来的排队等前面跑完（不是拒绝，也不是静默丢弃）
@@ -2935,7 +2935,9 @@ async def task_detail(request: Request, task_id: int, db: Session = Depends(get_
         # v3.39：执行员这一步最容易把「计划」写成「真跑过」。卡片上先把边界说清楚。
         exec_note = ('<p class="muted" style="color:#e67e22;margin:4px 0 0">'
                      '⚠️ 平台侧跑不到你本机（Termux / ~/fin）的文件与脚本。这一步的产出是命令清单 + 状态声明；'
-                     '除非正文第一行写了「【执行状态：真跑】」，否则里面的输出都不是真实执行结果。</p>'
+                     '除非正文第一行写了「【执行状态：真跑】」，否则里面的输出都不是真实执行结果。'
+                     '派发时已把项目资料清单、近几次真实产出、平台看不到的路径一起交给它，'
+                     '正文里引用材料都会写明来源。</p>'
                      if s.title == "任务执行" else '')
         badge_fin = ' <span class="badge" style="background:#f39c12">💰 财务</span>' if is_finance else ''
         left_color = "#f39c12" if is_finance else color
@@ -3245,6 +3247,9 @@ AI_STEP_HINT = {
                "平台侧跑不到用户本机（Termux / ~/fin）的文件与脚本时，一律写「环境不具备」，并在第 2 小节原样写"
                "「未执行 · 平台环境无此目录，以下为预期输出格式，非真实结果」，"
                "严禁粘贴看起来像真实输出的 JSON / 日志 / 数字块，严禁把项目背景资料里的旧数字当成这次跑出来的结果。"
+               "提示词里会给「项目资料库」「最近几次真实产出」「平台看不到的东西」三段材料："
+               "能引用的只能来自这三段，引用时写明是哪一份；这三段里没有的，就是你没有的东西，"
+               "不许用常识补齐，更不许把自己写的命令当成执行过的证据。"
                "然后严格按 4 个小节作答，标题就用：「1. 执行步骤」（命令/脚本/工具与参数，要能直接复制）"
                "「2. 执行结果」（真跑就贴真实输出并给取数来源；没跑就写未执行原因）"
                "「3. 遇到的问题与处理」「4. 下一步建议」。"),
@@ -3478,8 +3483,17 @@ async def _run_pipeline_body(task_id: int):
                 planned_display = ai_engine.SPECS.get(planned, {}).get("display", planned)
                 _extra = ("" if sub_title in AI_STEP_HINT
                           else ((agent.capability_profile or "") if agent else ""))
+                _materials, _mstat = "", {"docs": 0, "history": 0, "knowledge": 0}
+                if sub_title in ("任务执行", "执行处理"):
+                    _materials, _mstat = _real_materials(db, task, sub_title)
+                    log_message(db, "材料带入",
+                                f"「{sub_title}」已带入真实材料：项目资料 {_mstat['docs']} 份、"
+                                f"历史产出 {_mstat['history']} 条、项目经验 {_mstat['knowledge']} 条；"
+                                f"同时列明 {len(BLIND_SPOTS)} 处平台看不到的路径。",
+                                _user(db, creator_id), task_id, sub_id)
+                    db.commit()
                 _prompt = _ai_prompt_raw(task_title, task_desc, sub_title, prev,
-                                         project_ctx, review_ctx, _extra)
+                                         project_ctx, review_ctx, _extra, _materials)
 
                 # v3.38：这一家被限流/5xx/超时，就换下一家已配密钥的引擎接着试，
                 # 不再一次 429 就把整条流水线判死。换过谁、为什么换，全部写进流水与子任务卡片。
@@ -3609,12 +3623,77 @@ async def _run_pipeline_body(task_id: int):
         db.close()
 
 
+# 平台侧看不到的环境：写死在代码里，免得每次靠模型自己猜「我能不能读到」
+BLIND_SPOTS = [
+    "用户本机 Termux 里的目录（如 ~/fin、/home/user/Doubao/chats/…）及其中的脚本、台账、CSV",
+    "用户手机上的 App 内数据（飞书表、支付宝、券商软件等）",
+    "平台容器里的文件（/app/…）与线上数据库内容、Railway 环境变量的值",
+]
+
+
+def _real_materials(db: Session, task, sub_title: str, limit: int = 3):
+    """v3.42：把「平台里到底有什么能引用的真东西」摊给这一步的 AI，并明说哪些它看不见。
+    返回 (提示词段落, 统计 dict)。没有材料时也照样返回一段 —— 「没材料」本身就是要它知道的实话。"""
+    parts, stat = [], {"docs": 0, "history": 0, "knowledge": 0}
+    p = _project_of_task(db, task)
+    if p:
+        docs = (db.query(ProjectDoc).filter(ProjectDoc.project_id == p.id)
+                .order_by(ProjectDoc.created_at.desc()).limit(8).all())
+        stat["docs"] = len(docs)
+        if docs:
+            lines = []
+            for d in docs:
+                ex = (d.excerpt or "").strip().replace("\n", " ")[:110]
+                lines.append(f"- {d.title}（{d.category or '文档'}，{d.ext or ''} {d.size or ''}"
+                             f"{'，' + d.path if d.path else ''}）"
+                             f"{'：' + ex if ex else '：只有登记信息，没有正文'}")
+            parts.append("【项目资料库（平台内，可以直接引用）】\n" + "\n".join(lines))
+        else:
+            parts.append("【项目资料库】这个项目还没有登记任何资料文件——"
+                         "下面凡涉及具体文件内容的地方，你没有依据，不许自己编。")
+
+        kn = (db.query(Knowledge).filter(Knowledge.scope == "project",
+                                         Knowledge.project_id == p.id)
+              .order_by(Knowledge.updated_at.desc()).limit(5).all())
+        stat["knowledge"] = len(kn)
+        if kn:
+            parts.append("【这个项目踩过的坑 / 已知事实】\n" + "\n".join(
+                f"- {k.title}（来源 {k.source}）：{(k.content or '')[:140]}" for k in kn))
+
+    # 同一步骤在本项目（没项目就全局）最近的已完成产出，只取真实存下来的正文
+    q = (db.query(SubTask, Task).join(Task, SubTask.task_id == Task.id)
+         .filter(SubTask.title == sub_title, SubTask.status == "completed",
+                 SubTask.task_id != task.id, SubTask.result != ""))
+    if p:
+        q = q.filter(Task.project_id == p.id)
+    rows = q.order_by(SubTask.id.desc()).limit(limit).all()
+    stat["history"] = len(rows)
+    if rows:
+        blocks = []
+        for st, tk in rows:
+            when = (st.completed_at or st.started_at)
+            fmt = "格式通过" if st.format_ok else "格式散"
+            prov = ai_engine.SPECS.get(st.provider or "", {}).get("display", st.provider or "未知")
+            blocks.append(f"- 任务「{tk.title}」{when.strftime('%m-%d %H:%M') if when else ''}　{prov}　{fmt}\n"
+                          f"  {(st.result or '').strip()[:260].replace(chr(10), ' / ')}")
+        parts.append(f"【最近 {len(rows)} 次「{sub_title}」的真实产出（平台里存着的原文，可作参照，"
+                     f"但别当成这次的结果）】\n" + "\n".join(blocks))
+
+    parts.append("【平台看不到、你也没有的东西（这些一律不许写成已经拿到或已经跑过）】\n"
+                 + "\n".join(f"- {b}" for b in BLIND_SPOTS)
+                 + "\n要用到上面这些而实际没拿到，就在正文里直说「环境不具备 / 未执行」，并写清缺哪一个。")
+    return "\n\n".join(parts), stat
+
+
 def _ai_prompt_raw(task_title: str, task_desc: str, sub_title: str, prev: list,
-                   project_ctx: str = "", review_ctx: str = "", hint_extra: str = "") -> str:
+                   project_ctx: str = "", review_ctx: str = "", hint_extra: str = "",
+                   materials: str = "") -> str:
     ctx = "\n\n".join(f"【{t}】\n{(r or '')[:800]}" for t, r in prev) or "（这是第一步）"
     # v3.37：自定义岗位的步骤没有内置提示词，用该岗位的职责说明当要求
     hint = hint_extra.strip() or AI_STEP_HINT.get(sub_title, "完成本步骤。")
     head = (project_ctx + "\n\n") if project_ctx else ""
+    if materials:
+        head += materials + "\n\n"
     if review_ctx:
         head += ("【上一轮验收未通过，这一版必须先把下面的问题解决掉，否则还会被打回】\n"
                  f"{review_ctx[:2000]}\n\n")
