@@ -49,7 +49,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ai as ai_engine
 
 # --------------------------------------------------------------------------- 配置
-APP_VERSION = "v3.57"
+APP_VERSION = "v3.58"
 
 # ---- 派发并发上限：防"点十下发四十次调用"把预算烧穿 ----
 # 同时最多跑几个任务；多出来的排队等前面跑完（不是拒绝，也不是静默丢弃）
@@ -1547,15 +1547,17 @@ def quote_freshness(db: Session, project_id: int) -> dict:
         if not last.get(sym) or d > last[sym]:
             last[sym] = d
     stale, missing = [], []
+    per = []
     for i in items:
         d = last.get(i.symbol)
+        per.append(f"{i.symbol} {d or '无'}")
         if not d:
             missing.append(i.symbol)
         elif d < want.strftime("%Y-%m-%d"):
             stale.append(f"{i.symbol}({d})")
     weekend = today.isoweekday() > 5
     return {"ok": True, "want": want.strftime("%Y-%m-%d"), "stale": stale, "missing": missing,
-            "weekend": weekend, "n": len(items),
+            "per": per, "weekend": weekend, "n": len(items),
             "today_is_trade_day": not weekend}
 
 
@@ -1565,15 +1567,22 @@ SELFCOMPUTE_RULES = [
      "平台自己去行情源抓前复权日线并写库"),
     ("gate_calc", ("闸门", "过闸", "池20日", "池等权", "20日滚动"),
      "平台按 gate_lamp 口径算池等权 20 日闸门"),
-    ("quote_fresh", ("盘前自检", "行情新鲜", "数据自检", "休市", "新鲜度"),
+    ("quote_fresh", ("盘前自检", "行情新鲜", "数据自检", "休市", "新鲜度", "自检", "交易日", "行情最新"),
      "平台比对库里最后一根K线日期与上一交易日，判行情有没有更新"),
 ]
 SELFCOMPUTE_NO = [
-    (("复盘", "写入飞书表", "飞书表", "台账", "记账"), "要写飞书表/台账文件 —— 那些文件在你手机里，平台读不到也写不进"),
-    (("飞书", "私聊", "推送", "提醒"), "要发飞书/推送 —— 平台没有你的推送凭据（走你本机的 bot_push.py）"),
-    (("app 刷新", "app刷新", "发布", "重建", "部署"), "要重建并发布 App —— 那会动 Railway 部署，属生产链，平台内不做"),
-    (("下单", "条件单", "成交", "买卖", "挂单"), "涉及下单/条件单 —— 按纪律必须你本人确认，平台不代替下单"),
-    (("模拟记账", "影子", "盘中模拟", "取价"), "依赖你本机 5 分钟线取价与记账脚本，平台没有同源数据"),
+    # True = 整条都不能由平台代（按钮不出现）；False = 只是复合提示（可代一环，但必须警告）
+    (("全链路", "全流程", "发布", "重建", "部署"),
+     "含重建/发布 App 等生产链动作 —— 平台内不做（会动 Railway 部署）", True),
+    (("刷新",), "还有刷新动作（多半是刷台账或刷 App）", False),
+    (("复盘", "写入飞书表", "飞书表", "台账", "记账"),
+     "要写飞书表/台账文件 —— 那些文件在你手机里，平台读不到也写不进", True),
+    (("飞书", "私聊", "推送", "提醒"),
+     "要发飞书/推送 —— 平台没有你的推送凭据（走你本机的 bot_push.py）", True),
+    (("下单", "条件单", "成交", "买卖", "挂单"),
+     "涉及下单/条件单 —— 按纪律必须你本人确认，平台不代替下单", True),
+    (("模拟记账", "影子", "盘中模拟", "取价"),
+     "依赖你本机 5 分钟线取价与记账脚本，平台没有同源数据", True),
 ]
 
 
@@ -1584,10 +1593,22 @@ def suggest_selfcompute(r) -> "tuple":
     for ex, keys, why in SELFCOMPUTE_RULES:
         if any(k.lower() in text for k in keys):
             return ex, why
-    for keys, why in SELFCOMPUTE_NO:
+    for keys, why, _hard in SELFCOMPUTE_NO:
         if any(k.lower() in text for k in keys):
             return "", why
     return "", "看不出这条要干什么；平台没有对应能力，保持等外部回填"
+
+
+def coverage_info(r) -> "tuple":
+    """这条例程里还有哪些环节是平台做不了的 —— 用来警告「改自算 ≠ 整条完成」。
+    v3.58 起因：09:00 盘前全链路自检、09:31 开盘刷新这类复合动作，
+    平台只代其中一环就把例程标成「完成」，会让你误以为整条都做了。"""
+    text = ((r.name or "") + " " + (r.checklist or "")).lower()
+    blocks, notes = [], []
+    for keys, why, hard in SELFCOMPUTE_NO:
+        if any(k.lower() in text for k in keys):
+            (blocks if hard else notes).append(why)
+    return blocks, notes
 
 
 def run_routine_job(db: Session, r: "Routine"):
@@ -1624,6 +1645,8 @@ def run_routine_job(db: Session, r: "Routine"):
                    f"库里最新应到 {f['want']}")
             if f["missing"]:
                 msg += (f"；但 {len(f['missing'])} 只从没抓过行情：" + "，".join(f["missing"][:6]))
+            if f.get("per"):
+                msg += "；库里最新：" + " / ".join(f["per"][:6])
             return "ok", msg
         if f["missing"]:
             return "fail", (f"有 {len(f['missing'])} 只从没抓过行情："
@@ -8380,13 +8403,23 @@ def _selfcompute_panel(rows, admin: bool) -> str:
         if (r.executor or "").strip():
             continue
         sug, why = suggest_selfcompute(r)
-        (can if sug else cannot).append((r, sug, why))
+        blocks, notes = coverage_info(r)
+        if blocks:
+            cannot.append((r, sug, "平台替不了：" + blocks[0]))
+        elif sug and notes:                     # 复合动作：只能代一环，不算「能接」
+            cannot.append((r, sug, "复合动作，只能代「" + sug + "」一环；还有：" + notes[0]))
+        elif sug:
+            can.append((r, sug, why))
+        else:
+            cannot.append((r, sug, why))
     if not can and not cannot:
         return ""
     head = (f'<div class="card"><h3 style="margin-top:0">平台能接的手动活</h3>'
             f'<p class="muted">现在还等外部回填的有 <b>{len(can) + len(cannot)}</b> 条：'
             f'其中 <b style="color:#8e44ad">{len(can)}</b> 条平台有对应代码、能改成自算；'
-            f'<b style="color:#e67e22">{len(cannot)}</b> 条替不了（下面逐条写原因）。</p>')
+            f'<b style="color:#e67e22">{len(cannot)}</b> 条替不了或只能代一环（下面逐条写原因）。</p>'
+            f'<p class="muted">口径：只有「整条都能由平台做完」的才给紫色按钮；'
+            f'复合动作（如「全链路自检」「开盘刷新」）平台只代其中一环，给按钮会让你误以为整条完成了。</p>')
     items = ""
     for r, sug, why in can:
         items += (f'<li>{esc(r.at_time)} <b>{esc(r.name)}</b> → 可改 <code>{esc(sug)}</code>'
@@ -8451,9 +8484,19 @@ def routines_dashboard(request: Request, db: Session = Depends(get_db)):
         ops = ""
         # v3.56：给「还没交给平台」的例程一条明确判定 —— 能接的给按钮，不能接的说清为什么
         adv = ""
+        blocks, notes = coverage_info(r)
+        warn_style = "color:#b9770e;font-size:12px;margin-top:4px"
         if not ex:
             sug, why = suggest_selfcompute(r)
-            if is_admin(me) and sug and r.status == "active":
+            if blocks:
+                adv = (f'<div style="{warn_style}">⚠️ 平台替不了：{esc(blocks[0])}'
+                       + (f'<br>另有：{esc("；".join(notes[:1]))}' if notes else '') + '</div>')
+            elif sug and notes:
+                # 复合动作：平台只能代其中一环 —— 不给「一键改成自算」，改了就成假绿
+                adv = (f'<div style="{warn_style}">⚠️ 复合动作，平台只能代其中一环（{esc(sug)}）：'
+                       f'{esc(why)}<br>这条还有 —— {esc("；".join(notes[:2]))}。'
+                       f'改成自算会让本行显示「完成」而其它环节没人做。真要改，用左边的「指定执行器」。</div>')
+            elif sug and is_admin(me) and r.status == "active":
                 adv = (f'<div style="margin-top:4px"><form method="post" '
                        f'action="/routines/{r.id}/selfcompute" style="display:inline">'
                        f'<button class="btn btn-sm" style="background:#8e44ad">改成平台自算（{esc(sug)}）</button>'
@@ -8465,6 +8508,10 @@ def routines_dashboard(request: Request, db: Session = Depends(get_db)):
             else:
                 adv = (f'<div class="muted" style="font-size:12px;margin-top:4px">'
                        f'平台替不了：{esc(why)}</div>')
+        elif blocks or notes:
+            extra = (blocks + notes)[:2]
+            adv = (f'<div style="{warn_style}">⚠️ 平台只做「{esc(ex)}」这一环；这条还包括 —— '
+                   f'{esc("；".join(extra))}。别把本行「完成」当整条完成。</div>')
         if is_admin(me) and r.status == "active":
             if ex and st not in ("ok", "fail", "skipped"):
                 ops += (f'<form method="post" action="/routines/{r.id}/run-now" style="display:inline">'

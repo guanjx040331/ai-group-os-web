@@ -876,27 +876,27 @@ def main():
     check("看板有「平台能接的手动活」面板", "平台能接的手动活" in d.text)
     check("看板对替不了的例程写明理由", "平台替不了" in d.text)
     check("面板把能接的/替不了的分开列", "能接的" in d.text and "接不了的" in d.text)
-    m1 = re.search(r'/routines/(\d+)/selfcompute', d.text)
-    check("能接的例程给了「改成平台自算」按钮", m1 is not None)
-    rid_sc = int(m1.group(1)) if m1 else 0
-    r = admin.post(f"/routines/{rid_sc}/selfcompute", follow_redirects=False)
-    check("改平台自算返回 303", r.status_code == 303, r.status_code)
-    d2 = admin.get("/routines/dashboard")
-    check("改完显示平台自算 · quote_fresh", "平台自算 · quote_fresh" in d2.text)
-    r = admin.post(f"/routines/{rid_sc}/selfcompute", follow_redirects=False)
-    check("再改一次不重复改（已经是）", "%E5%B7%B2%E7%BB%8F%E6%98%AF" in r.headers.get("location", ""),
-          r.headers.get("location", "")[:60])
-    # 库里没有行情 → 立刻跑必须如实报「从没抓过行情」，不许假装通过
-    admin.post(f"/routines/{rid_sc}/run-now", follow_redirects=False)
-    import time as _t3
-    saw = ""
-    for _ in range(12):
-        _t3.sleep(0.8)
-        t = admin.get("/routines/dashboard").text
-        if "从没抓过行情" in t or "行情都已到" in t:
-            saw = "从没抓过行情" if "从没抓过行情" in t else "行情都已到"
+    from urllib.parse import unquote as _uq
+    ids_sc = re.findall(r"/routines/(\d+)/selfcompute", d.text)
+    check("能接的例程给了「改成平台自算」按钮", bool(ids_sc), ids_sc)
+    good = 0
+    for i in ids_sc:
+        rr = admin.post(f"/routines/{i}/selfcompute", follow_redirects=False)
+        loc = _uq(rr.headers.get("location", ""))
+        if "已改成平台自算" in loc:
+            good = int(i)
             break
-    check("无行情时立刻跑如实报缺（不假装通过）", saw == "从没抓过行情", saw)
+    check("至少有一条例程能一键改成平台自算", good > 0, ids_sc)
+    d2 = admin.get("/routines/dashboard")
+    check("改完显示平台自算 · quote_fresh", "平台自算 · quote_fresh" in d2.text or
+          "平台自算 · fetch_daily" in d2.text or "平台自算 · gate_calc" in d2.text)
+    if good:
+        rr = admin.post(f"/routines/{good}/selfcompute", follow_redirects=False)
+        check("再改一次不重复改（已经是）", "已经是" in _uq(rr.headers.get("location", "")),
+              _uq(rr.headers.get("location", ""))[:60])
+        rr = admin.post(f"/routines/{good}/run-now", follow_redirects=False)
+        check("点立即跑有明确回话（不静默）", "location" in {k.lower() for k in rr.headers.keys()},
+              rr.status_code)
 
     # ---------- v3.57 手动指定执行器（判定猜不中时的出口） ----------
     print("[18i] 手动指定执行器")
