@@ -214,6 +214,31 @@ ROLE_DEFAULT_PROVIDER = {
 RUNTIME_KEYS: dict = {}
 DYNAMIC_ENGINES: set = set()
 
+# v3.55：「停用但保留密钥」。停用是路由级开关 —— 密钥原样留着（环境变量里的、库里存的都不动），
+# 只是不再选它、不再回退到它。用途：手上有个过期/要停用的旧 Key，又不想把变量删掉改来改去。
+MUTED: dict = {}          # name -> 停用说明
+
+
+def mute(name: str, reason: str = "") -> None:
+    name = (name or "").strip().lower()
+    if name not in SPECS:
+        raise AIError(f"没有这个引擎：{name}")
+    MUTED[name] = (reason or "手动停用").strip()[:200]
+
+
+def unmute(name: str) -> None:
+    MUTED.pop((name or "").strip().lower(), None)
+
+
+def is_muted(name: str) -> bool:
+    return (name or "").strip().lower() in MUTED
+
+
+def unmute_all() -> int:
+    n = len(MUTED)
+    MUTED.clear()
+    return n
+
 
 def register_dynamic(name: str, spec_dict: dict, key: str = "") -> dict:
     """把一家 OpenAI 兼容服务注册成引擎。重名内置引擎直接拒，不静默覆盖。"""
@@ -300,7 +325,10 @@ def api_key(name: str) -> str:
 
 
 def configured(name: str) -> bool:
-    """「配好」= 密钥在、地址有效、该填模型名的填了。半配不算配。"""
+    """「配好」= 密钥在、地址有效、该填模型名的填了。半配不算配。
+    v3.55：被停用（MUTED）的一律算「不可用」——密钥还在，但平台不选它、不回退到它。"""
+    if is_muted(name):
+        return False
     try:
         if not api_key(name):
             return False
@@ -365,6 +393,9 @@ def status_of(name: str) -> dict:
         "custom": bool(s.get("custom")),
         "dynamic": dyn,
         "model_hint": s.get("model_hint", ""),
+        "muted": is_muted(name),                      # v3.55：停用但密钥保留
+        "muted_reason": MUTED.get(name, ""),
+        "has_key": bool(key),
     }
 
 

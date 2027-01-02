@@ -838,6 +838,32 @@ def main():
     r3 = admin.get("/admin/providers")
     check("解绑后显示走主备池", "按主备顺序自动选" in r3.text)
 
+    # ---------- v3.55 停用但保留密钥 ----------
+    print("[18g] 引擎停用（保留 Key）")
+    r = admin.post("/admin/engines/no_such_engine/mute", data={"on": "1"})
+    check("停用不存在的引擎被挡", "err=" in r.headers.get("location", ""), r.status_code)
+    r = admin.post("/admin/engines/glm/mute", data={"on": "1", "reason": "旧Key过期"},
+                   follow_redirects=False)
+    check("停用 glm 返回 303", r.status_code == 303, r.status_code)
+    r = admin.get("/admin/providers")
+    check("页面出现「已停用」标记", "⏸ 已停用" in r.text)
+    check("页面显示停用原因", "旧Key过期" in r.text)
+    check("页面有「重新启用」入口", "/admin/engines/glm/mute" in r.text and "重新启用" in r.text)
+    r = admin.get("/healthz")
+    check("/healthz 的 ai_muted 里有 glm", "glm" in r.json().get("ai_muted", []),
+          r.json().get("ai_muted"))
+    # 停用必须真的挡住路由（不能只是页面显示停用、背后照用）：
+    # /admin/providers 顶部「已配置 x 家」与 healthz 的 ai_configured 都要把它排除
+    r = admin.get("/healthz")
+    check("停用后不进 ai_configured", "glm" not in r.json().get("ai_configured", []),
+          r.json().get("ai_configured"))
+    r = admin.post("/admin/engines/glm/mute", data={"on": "0"}, follow_redirects=False)
+    check("重新启用返回 303", r.status_code == 303, r.status_code)
+    r = admin.get("/healthz")
+    check("/healthz 的 ai_muted 清空", r.json().get("ai_muted") == [], r.json().get("ai_muted"))
+    r = admin.get("/admin/providers")
+    check("页面不再标停用", "⏸ 已停用" not in r.text)
+
     # ---------- 清理 ----------
     print("[19] 清理与退出")
     r = admin.post(f"/tasks/{task_id}/delete")

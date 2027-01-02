@@ -49,7 +49,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ai as ai_engine
 
 # --------------------------------------------------------------------------- 配置
-APP_VERSION = "v3.54"
+APP_VERSION = "v3.55"
 
 # ---- 派发并发上限：防"点十下发四十次调用"把预算烧穿 ----
 # 同时最多跑几个任务；多出来的排队等前面跑完（不是拒绝，也不是静默丢弃）
@@ -435,6 +435,18 @@ class AIProvider(Base):
     created_at = Column(DateTime, default=datetime.now)
     verified_at = Column(DateTime, nullable=True)
     last_error = Column(Text, default="")
+
+
+class AIEngineMute(Base):
+    """v3.55：把某家引擎「停用但保留密钥」。
+    为什么不删 Key：旧 Key 可能还要留档/以后复用；env 里的 Key 删掉要回 Railway 改变量、等重启。
+    停用只挡路由（不选它、不回退到它），密钥一个字都不动，随时可以再启用。
+    """
+    __tablename__ = "ai_engine_mutes"
+    id = Column(Integer, primary_key=True, index=True)
+    name = Column(String, unique=True, index=True)
+    reason = Column(String, default="")
+    created_at = Column(DateTime, default=datetime.now)
 
 
 class AIDiscovery(Base):
@@ -1672,6 +1684,7 @@ async def timeout_loop():
 async def lifespan(_: FastAPI):
     init_db()
     _load_dynamic_engines()   # v3.47：把平台内登记的引擎装回内存（重启后仍然可用）
+    _load_engine_mutes()      # v3.55：把「停用但保留密钥」的名单装回内存
     _heal_once()          # v3.26：重启后先把上次留下的半截任务收干净
     sweeper = None
     if TIMEOUT_TASK_MIN >= 0 or TIMEOUT_SUB_MIN >= 0:
@@ -1793,6 +1806,7 @@ async def healthz(db: Session = Depends(get_db)):
         "primary_project": (_primary_project(db).name if _primary_project(db) else ""),
         "ai_engines": len(ai_engine.SPECS),
         "ai_configured": ai_engine.any_configured(),
+        "ai_muted": sorted(ai_engine.MUTED.keys()),      # v3.55：停用但保留密钥的（名字而已，不含密钥）
     }
 
 
@@ -6452,12 +6466,29 @@ async def admin_providers(request: Request, db: Session = Depends(get_db)):
     for name in order:
         st = ai_engine.status_of(name)
         ok = st["configured"]
-        badge = ('<span class="badge" style="background:#27ae60">已配置</span>' if ok
-                 else '<span class="badge" style="background:#e67e22">未配置</span>')
+        if st.get("muted"):
+            badge = ('<span class="badge" style="background:#7f8c8d">⏸ 已停用</span>')
+        elif ok:
+            badge = '<span class="badge" style="background:#27ae60">已配置</span>'
+        else:
+            badge = '<span class="badge" style="background:#e67e22">未配置</span>'
+        # v3.55：停用但保留密钥 —— 密钥一个字都没动，只是不选它、不回退到它
+        mute_note = (f'<br><span style="color:#7f8c8d;font-size:12px">已停用：{esc(st.get("muted_reason") or "手动停用")}'
+                     f'（密钥仍保留，随时可再启用）</span>') if st.get("muted") else ''
+        if st.get("muted"):
+            mute_btn = (f'<form method="post" action="/admin/engines/{esc(st["name"])}/mute" style="margin-top:6px">'
+                        f'<input type="hidden" name="on" value="0">'
+                        f'<button class="btn btn-sm" style="background:#27ae60">▶︎ 重新启用</button></form>')
+        else:
+            mute_btn = (f'<form method="post" action="/admin/engines/{esc(st["name"])}/mute" style="margin-top:6px">'
+                        f'<input type="hidden" name="on" value="1">'
+                        f'<input name="reason" placeholder="停用原因（选填，如：旧 Key 已过期）" '
+                        f'style="width:100%;margin-bottom:4px;padding:6px;border-radius:8px;border:1px solid #ddd">'
+                        f'<button class="btn btn-sm" style="background:#7f8c8d">⏸ 停用（保留 Key）</button></form>')
         rows += f"""
         <tr>
           <td><strong>{esc(st['display'])}</strong><br><span class="muted">{esc(st['name'])}</span></td>
-          <td>{badge}<br><span class="muted">{esc(st['key_env'])}</span><br>
+          <td>{badge}{mute_note}<br><span class="muted">{esc(st['key_env'])}</span><br>
               <span class="muted">{esc(st['key_hint'])}</span></td>
           <td><span class="muted">{esc(st['model'])}</span>
               {('<br><span class="muted">' + esc(st['model_hint']) + '</span>') if st.get('model_hint') and not ok else ''}
@@ -6476,6 +6507,7 @@ async def admin_providers(request: Request, db: Session = Depends(get_db)):
                 <button class="btn btn-sm" style="background:#27ae60">加密保存并试一次</button>
               </form>
             </details>
+            {mute_btn}
           </td>
         </tr>
         """
@@ -6489,7 +6521,11 @@ async def admin_providers(request: Request, db: Session = Depends(get_db)):
             sel += f'<option value="{k}"{" selected" if cur == k else ""}>{esc(v["display"])}</option>'
         sel += "</select>"
         # v3.54：绑了但没配 Key = 派单时直接失败。以前页面看不出来，现在标红说清楚。
-        if cur and not ai_engine.configured(cur):
+        if cur and ai_engine.is_muted(cur):
+            warn = (f'<div style="color:#e74c3c;font-size:12px;margin-top:4px">'
+                    f'⚠️ 绑的「{esc(ai_engine.SPECS.get(cur, {}).get("display", cur))}」已停用，'
+                    f'派单到这步会失败；先在上面把这家重新启用，或改成「未绑定」走主备池</div>')
+        elif cur and not ai_engine.configured(cur):
             warn = (f'<div style="color:#e74c3c;font-size:12px;margin-top:4px">'
                     f'⚠️ 绑的「{esc(ai_engine.SPECS.get(cur, {}).get("display", cur))}」还没有可用密钥，'
                     f'派单到这步会失败；去上面那张表给这家填 Key，或先改成「未绑定」走主备池</div>')
@@ -6526,6 +6562,8 @@ async def admin_providers(request: Request, db: Session = Depends(get_db)):
       <thead><tr><th>引擎</th><th>密钥</th><th>模型</th><th>接口</th><th>操作</th></tr></thead>
       <tbody>{rows}</tbody>
     </table>
+    <p class="muted">「⏸ 停用（保留 Key）」是路由级开关：密钥原样留着（环境变量里的也不动），
+      只是平台不再选这家、回退时也跳过它。旧 Key 想作废又不想回 Railway 删变量时用它。</p>
     <p class="muted" style="margin-top:14px">各家默认模型名会随厂商下线而失效（例：星火 generalv3.5、Grok grok-2、Gemini 1.5 均已停服）。
       调用报 4xx 说模型不存在时，用 <code>名字_MODEL</code> 换成你账号里可用的模型名即可，不用改代码。</p>
     <p class="muted">Railway → Variables 里加：<code>DEEPSEEK_API_KEY</code>、<code>DOUBAO_API_KEY</code>、<code>KIMI_API_KEY</code> 等；
@@ -6730,6 +6768,27 @@ def _load_dynamic_engines() -> int:
         print(f"🔌 平台内登记的引擎已载入 {n} 家")
     for b in bad:
         print(f"⚠️  引擎载入失败 {b}")
+    return n
+
+
+def _load_engine_mutes() -> int:
+    """启动时把停用名单装回内存。表不存在/没数据就是 0 家，不影响启动。"""
+    db = SessionLocal()
+    n = 0
+    try:
+        ai_engine.unmute_all()
+        for row in db.query(AIEngineMute).all():
+            try:
+                ai_engine.mute(row.name, row.reason or "")
+                n += 1
+            except Exception:
+                pass
+    except Exception as e:
+        print(f"⚠️  停用名单载入失败：{e}")
+    finally:
+        db.close()
+    if n:
+        print(f"⏸️  已停用但仍保留密钥的引擎 {n} 家")
     return n
 
 
@@ -7273,6 +7332,42 @@ async def admin_agents_unbind_unconfigured(request: Request, db: Session = Depen
         audit(db, me, "清理未配置绑定", "agent", None, "、".join(changed)[:200], request)
         db.commit()
     tip = ("已把 " + "、".join(changed) + " 改为未绑定，改走主备池") if changed else "没有「绑了但没配密钥」的岗位，不用改"
+    return RedirectResponse(url="/admin/providers?ok=" + url_quote(tip), status_code=303)
+
+
+@app.post("/admin/engines/{name}/mute")
+async def admin_engine_mute(name: str, request: Request, db: Session = Depends(get_db)):
+    """v3.55：停用但保留密钥。停用只挡路由，密钥（环境变量里的、库里存的）一个字都不动。
+    典型用途：手上有份旧 Key 想停掉，又不想回 Railway 删变量、等重启。"""
+    me, gate = admin_gate(request, db)
+    if gate:
+        return gate
+    name = (name or "").strip().lower()
+    if name not in ai_engine.SPECS:
+        return RedirectResponse(url=f"/admin/providers?err={url_quote('没有这个引擎：' + name)}", status_code=303)
+    form = await request.form()
+    on = (form.get("on") or "1").strip() == "1"
+    reason = (form.get("reason") or "").strip()[:200]
+    row = db.query(AIEngineMute).filter(AIEngineMute.name == name).first()
+    if on:
+        ai_engine.mute(name, reason)
+        if not row:
+            row = AIEngineMute(name=name)
+            db.add(row)
+        row.reason = reason
+        log_message(db, "引擎停用", f"已停用「{name}」（密钥保留，不再参与选路与回退）：{reason or '未填原因'}", me)
+        audit(db, me, "停用引擎", "ai_provider", None, name, request)
+        tip = f"已停用「{name}」，密钥仍然保留；要用回来点「重新启用」"
+    else:
+        ai_engine.unmute(name)
+        if row:
+            db.delete(row)
+        log_message(db, "引擎停用", f"已重新启用「{name}」", me)
+        audit(db, me, "启用引擎", "ai_provider", None, name, request)
+        now = ai_engine.configured(name)
+        tip = (f"已重新启用「{name}」" if now else
+               f"已重新启用「{name}」，但它还是没有可用密钥/地址，等于没用上")
+    db.commit()
     return RedirectResponse(url="/admin/providers?ok=" + url_quote(tip), status_code=303)
 
 
