@@ -687,6 +687,7 @@ def main():
     check("下拉里是真实文档地址", "https://openrouter.ai/docs/quickstart" in page)
     r = admin.post("/admin/ai-radar/add", data={"name": "只填名字"}, follow_redirects=True)
     check("只填名字也能登记（文档地址非必填）", r.status_code == 200 and "只填名字" in r.text, r.status_code)
+
     r = admin.post("/admin/ai-radar/1/integrate", data={
         "engine_name": "accvendor", "display": "验收厂商",
         "base_url": "https://api.example.com/v1", "model": "acc-model",
@@ -745,6 +746,30 @@ def main():
     check("清理两个引擎后回到 17", hz.get("ai_engines") == 17, hz.get("ai_engines"))
     r = anon.get("/admin/ai-radar")
     check("匿名访问 AI 雷达跳登录", r.status_code == 303, r.status_code)
+
+    # ---------- v3.50 / v3.51 批量接入 + 内置引擎也能在平台内填 Key ----------
+    print("[18c] 批量接入 / 内置引擎填 Key")
+    r = admin.get("/admin/ai-radar")
+    check("登记卡里有「一次全接上」入口", "一次全接上" in r.text and "/admin/ai-radar/bulk" in r.text)
+    r = admin.get("/admin/providers")
+    check("引擎密钥页每行可填 Key", 'action="/admin/providers/kimi/key"' in r.text)
+    r = admin.post("/admin/providers/kimi/key", data={"api_key": "abc"})
+    check("太短的密钥被挡（不静默存）", "err=" in r.headers.get("location", "")
+          and "%E5%AF%86%E9%92%A5%E5%A4%AA%E7%9F%AD" in r.headers.get("location", ""),
+          r.headers.get("location", "")[:50])
+    n_before = admin.get("/healthz").json().get("ai_engines")
+    r = admin.post("/admin/ai-radar/bulk", data={"lines": "kimi | https://api.moonshot.cn/v1 | kimi-k2.6 | sk-smoke-kimi-1234"})
+    hz = admin.get("/healthz").json()
+    check("批量给内置引擎填 Key 成功", "ok=" in r.headers.get("location", ""), r.headers.get("location", "")[:40])
+    check("内置引擎只绑 Key、不新增引擎", hz.get("ai_engines") == n_before, hz.get("ai_engines"))
+    check("内置引擎因此变成已配置", "kimi" in hz.get("ai_configured", []), hz.get("ai_configured"))
+    r = admin.get("/admin/providers")
+    check("页面标明「平台内填写」", "平台内填写" in r.text)
+    check("Key 明文不回显", "sk-smoke-kimi-1234" not in r.text)
+    r = admin.post("/admin/ai-radar/bulk", data={"lines": "badlineonly"})
+    check("批量里写错的行会点名报错", "err=" in r.headers.get("location", ""))
+    r = admin.post("/admin/ai-radar/bulk", data={"lines": "\n\n"})
+    check("空批次被挡", "err=" in r.headers.get("location", ""))
 
     # ---------- 清理 ----------
     print("[19] 清理与退出")

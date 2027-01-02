@@ -49,7 +49,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ai as ai_engine
 
 # --------------------------------------------------------------------------- 配置
-APP_VERSION = "v3.50"
+APP_VERSION = "v3.51"
 
 # ---- 派发并发上限：防"点十下发四十次调用"把预算烧穿 ----
 # 同时最多跑几个任务；多出来的排队等前面跑完（不是拒绝，也不是静默丢弃）
@@ -6354,6 +6354,14 @@ async def admin_providers(request: Request, db: Session = Depends(get_db)):
             <form method="post" action="/admin/providers/{esc(st['name'])}/test" style="display:inline">
               <button class="btn btn-sm" style="background:#3498db">测试</button>
             </form>
+            <details style="margin-top:6px">
+              <summary style="cursor:pointer;font-size:13px;color:#2c3e50">填 Key / 换 Key</summary>
+              <form method="post" action="/admin/providers/{esc(st['name'])}/key">
+                <input name="api_key" type="password" placeholder="粘这一家的 Key"
+                       style="width:100%;margin:6px 0;padding:8px;border-radius:8px;border:1px solid #ddd">
+                <button class="btn btn-sm" style="background:#27ae60">加密保存并试一次</button>
+              </form>
+            </details>
           </td>
         </tr>
         """
@@ -6581,9 +6589,7 @@ def _load_dynamic_engines() -> int:
         for row in db.query(AIProvider).filter(AIProvider.enabled == True).all():   # noqa: E712
             try:
                 key = dec_secret(row.key_enc)
-                ai_engine.register_dynamic(row.name, {
-                    "display": row.display, "base": row.base_url,
-                    "model": row.model, "strengths": row.strengths}, key=key)
+                _provider_bind(row, key)      # v3.51：内置引擎的行只回填 Key
                 n += 1
             except Exception as e:
                 bad.append(f"{row.name}：{e}")
@@ -6602,6 +6608,26 @@ def _load_dynamic_engines() -> int:
 def _radar_log(db: Session, discovery_id, step: str, status: str, detail: str = ""):
     db.add(AIIntegrationLog(discovery_id=discovery_id, step=step, status=status,
                             detail=(detail or "")[:2000]))
+
+
+def _provider_bind(row, key: str) -> str:
+    """把一行 AIProvider 装进运行时。内置引擎只绑 Key（地址模型用内置的），动态引擎注册全套。
+    返回 'builtin' 或 'dynamic'，调用方据此决定文案。"""
+    is_builtin = row.name in ai_engine.SPECS and not ai_engine.SPECS[row.name].get("dynamic")
+    if row.source == "builtin-key" or is_builtin:
+        ai_engine.bind_key(row.name, key)
+        return "builtin"
+    ai_engine.register_dynamic(row.name, {"display": row.display, "base": row.base_url,
+                                         "model": row.model, "strengths": row.strengths}, key=key)
+    return "dynamic"
+
+
+def _provider_drop(row) -> None:
+    """停用/删除一行时把运行时摘掉。内置引擎只摘 Key，不去动 SPECS。"""
+    if row.name in ai_engine.SPECS and not ai_engine.SPECS[row.name].get("dynamic"):
+        ai_engine.RUNTIME_KEYS.pop(row.name, None)
+    else:
+        ai_engine.unregister_dynamic(row.name)
 
 
 async def _probe_engine(name: str, timeout: float = 25.0) -> tuple:
@@ -6819,7 +6845,21 @@ async def admin_ai_radar(request: Request, db: Session = Depends(get_db)):
   <p><label>文档地址<br><input name="doc_url" id="docUrl" style="width:100%" placeholder="https://cursor.com/docs/api"></label></p>
   <p><label>备注（选填，为什么想接它）<br><input name="notes" style="width:100%" placeholder="听说代码能力强"></label></p>
   <button class="btn" type="submit">加入雷达</button>
-</form></div>
+</form>
+<details style="margin-top:14px;border-top:1px solid #eceef4;padding-top:12px">
+  <summary style="cursor:pointer;font-weight:600;color:#2c3e50">已经拿到好几家 Key，一次全接上（点开）</summary>
+  <p class="muted" style="font-size:13px">每行一家，用竖线分隔，顺序固定：<br>
+  <b>引擎名 | 接口地址 | 模型名 | API Key</b><br>
+  想自定义显示名就写成 5 段：引擎名 | 显示名 | 接口地址 | 模型名 | API Key。<br>
+  引擎名用小写英文，不能和内置 17 家重名；一次最多 20 家。</p>
+  <form method="post" action="/admin/ai-radar/bulk">
+    <p><label>一行一家<br>
+    <textarea name="lines" rows="6" style="width:100%;font-family:monospace;font-size:13px"
+      placeholder="siliconflow | https://api.siliconflow.cn/v1 | deepseek-ai/DeepSeek-V4-Flash | sk-xxx&#10;deepseek | https://api.deepseek.com/v1 | deepseek-chat | sk-yyy"></textarea></label></p>
+    <button class="btn" type="submit">批量登记并加密保存</button>
+  </form>
+</details>
+</div>
 """
 
     body = (f'<h2>AI 雷达 / 自主接入</h2>'
@@ -6957,6 +6997,79 @@ async def ai_radar_integrate(cid: int, request: Request, db: Session = Depends(g
                                 status_code=303)
 
 
+@app.post("/admin/ai-radar/bulk")
+async def ai_radar_bulk(request: Request, db: Session = Depends(get_db)):
+    """v3.50：一次粘多行接入多家，省得在手机上一家一家点。只做登记+加密落库，验证仍靠「测一次」。"""
+    me, gate = admin_gate(request, db)
+    if gate:
+        return gate
+    form = await request.form()
+    raw = (form.get("lines") or "").replace("\r", "")
+    rows = [ln.strip() for ln in raw.split("\n") if ln.strip() and not ln.strip().startswith("#")]
+    if not rows:
+        return RedirectResponse("/admin/ai-radar?err=没有可接入的行", status_code=303)
+    if len(rows) > 20:
+        return RedirectResponse("/admin/ai-radar?err=一次最多 20 家，请分批粘", status_code=303)
+    done, bad = [], []
+    for idx, line in enumerate(rows, 1):
+        parts = [x.strip() for x in line.split("|")]
+        if len(parts) == 4:
+            name, disp, base, model, key = parts[0], parts[0], parts[1], parts[2], parts[3]
+        elif len(parts) == 5:
+            name, disp, base, model, key = parts
+        else:
+            bad.append(f"第{idx}行分段数 {len(parts)}（应为 4 或 5）")
+            continue
+        name = name.lower()
+        if not key:
+            bad.append(f"第{idx}行缺 API Key")
+            continue
+        try:
+            spec0 = ai_engine.SPECS.get(name)
+            builtin = bool(spec0) and not spec0.get("dynamic")
+            row = db.query(AIProvider).filter(AIProvider.name == name).first()
+            if not row:
+                row = AIProvider(name=name)
+                db.add(row)
+            if builtin:                        # v3.51：内置 17 家只能用 Key，地址模型固定
+                env_name = spec0.get("key_env") or ""
+                if env_name and (os.getenv(env_name) or "").strip():
+                    raise ai_engine.AIError(f"用的是环境变量 {env_name}，环境变量优先，跳过去 Railway 改")
+                ai_engine.bind_key(name, key)
+                row.display, row.base_url = spec0["display"], spec0.get("base") or ""
+                row.model = spec0.get("model") or ""
+                row.source = "builtin-key"
+                done.append(f"{spec0['display']}（内置，只填了 Key）")
+            else:
+                ai_engine.register_dynamic(name, {"display": disp or name, "base": base.rstrip("/"),
+                                                 "model": model, "strengths": ""}, key=key)
+                row.display, row.base_url, row.model = disp or name, base.rstrip("/"), model
+                row.source = "bulk"
+                done.append(f"{disp or name}（{name}）")
+            row.key_enc, row.key_tail = enc_secret(key), key[-4:]
+            row.strengths, row.enabled = "", True
+            row.last_error, row.verified_at = "", None
+            db.add(AIIntegrationLog(discovery_id=None, step="批量接入", status="ok",
+                                    detail=f"{name} / 尾号 {key[-4:]}"))
+        except (ai_engine.AIError, ValueError) as e:
+            bad.append(f"第{idx}行 {name}：{str(e)[:60]}")
+            db.add(AIIntegrationLog(discovery_id=None, step="批量接入", status="failed",
+                                    detail=f"{name}：{str(e)[:300]}"))
+    if done:
+        _radar_log(db, None, "批量接入", "ok", "；".join(done)[:800])
+        log_message(db, "AI 接入", f"批量接入 {len(done)} 家：{'、'.join(done)[:200]}。尚未验证。", me)
+        audit(db, me, "批量接入AI", "ai_provider", None, "、".join(done)[:200], request)
+    db.commit()
+    if done and not bad:
+        tip = f"已登记 {len(done)} 家，密钥已加密；去「已接入」列表点「测一次」逐个验证"
+    elif done:
+        tip = f"接入 {len(done)} 家，跳过 {len(bad)} 行：{'；'.join(bad)[:120]}"
+    else:
+        return RedirectResponse(url=f"/admin/ai-radar?err={url_quote('全部没接上：' + '；'.join(bad)[:150])}",
+                                status_code=303)
+    return RedirectResponse(url=f"/admin/ai-radar?ok={url_quote(tip)}", status_code=303)
+
+
 @app.post("/admin/ai-radar/{cid}/test")
 async def ai_radar_test(cid: int, request: Request, db: Session = Depends(get_db)):
     me, gate = admin_gate(request, db)
@@ -7012,6 +7125,55 @@ async def ai_radar_delete(cid: int, request: Request, db: Session = Depends(get_
     log_message(db, "AI 雷达", f"删除候选「{name}」。", me)
     db.commit()
     return RedirectResponse(url=f"/admin/ai-radar?ok={url_quote('已删除候选：' + name)}", status_code=303)
+
+
+@app.post("/admin/providers/{name}/key")
+async def admin_provider_key(name: str, request: Request, db: Session = Depends(get_db)):
+    """v3.51：内置引擎也能在页面里填 Key，省掉回 Railway 改环境变量、等重启。
+    环境变量优先：某家已经有环境变量密钥时，这里填了也不会生效，直接挡住并说清楚。"""
+    me, gate = admin_gate(request, db)
+    if gate:
+        return gate
+    name = (name or "").strip().lower()
+    if name not in ai_engine.SPECS:
+        return RedirectResponse(url=f"/admin/providers?err={url_quote('没有这个引擎：' + name)}", status_code=303)
+    spec = ai_engine.SPECS[name]
+    env_name = spec.get("key_env") or ""
+    if env_name and (os.getenv(env_name) or "").strip():
+        return RedirectResponse(url=f"/admin/providers?err={url_quote(
+            f'这家用的是环境变量 {env_name}，环境变量优先，页面里填了不生效；要换只能去 Railway 改 {env_name}')}",
+            status_code=303)
+    form = await request.form()
+    key = (form.get("api_key") or "").strip()
+    if len(key) < 8:
+        return RedirectResponse(url=f"/admin/providers?err={url_quote('密钥太短，看起来不像完整的 Key')}",
+                                status_code=303)
+    try:
+        ai_engine.bind_key(name, key)
+    except ai_engine.AIError as e:
+        return RedirectResponse(url=f"/admin/providers?err={url_quote(str(e)[:150])}", status_code=303)
+    row = db.query(AIProvider).filter(AIProvider.name == name).first()
+    if not row:
+        row = AIProvider(name=name)
+        db.add(row)
+    row.display = spec["display"]
+    row.base_url = spec.get("base") or row.base_url or ""
+    row.model = spec.get("model") or row.model or ""
+    row.key_enc, row.key_tail = enc_secret(key), key[-4:]
+    row.enabled, row.source, row.last_error, row.verified_at = True, "builtin-key", "", None
+    _radar_log(db, None, "平台内填 Key", "ok", f"{name} 尾号 {key[-4:]}")
+    log_message(db, "AI 引擎", f"平台内为「{spec['display']}」填了密钥（尾号 {key[-4:]}），已加密入库。", me)
+    audit(db, me, "平台内填引擎密钥", "ai_provider", row.id, name, request)
+    db.commit()
+    ok, msg = await _probe_engine(name, timeout=25.0)
+    row.verified_at, row.last_error = datetime.now(), "" if ok else f"试调失败：{msg}"[:400]
+    _radar_log(db, None, "填 Key 后试调", "ok" if ok else "failed", msg)
+    db.commit()
+    if ok:
+        return RedirectResponse(url=f"/admin/providers?ok={url_quote(spec['display'] + ' 已保存并试通了')}",
+                                status_code=303)
+    return RedirectResponse(url=f"/admin/providers?err={url_quote('Key 已存下，但试调没通：' + msg[:120])}",
+                            status_code=303)
 
 
 @app.post("/admin/ai-providers/{pid}/add-model")
@@ -7080,9 +7242,7 @@ async def ai_provider_toggle(pid: int, request: Request, db: Session = Depends(g
     row.enabled = not bool(row.enabled)
     if row.enabled:
         try:
-            ai_engine.register_dynamic(row.name, {"display": row.display, "base": row.base_url,
-                                                "model": row.model, "strengths": row.strengths},
-                                       key=dec_secret(row.key_enc))
+            _provider_bind(row, dec_secret(row.key_enc))
         except Exception as e:
             row.enabled = False
             row.last_error = str(e)[:400]
@@ -7090,7 +7250,7 @@ async def ai_provider_toggle(pid: int, request: Request, db: Session = Depends(g
             return RedirectResponse(url=f"/admin/ai-radar?err={url_quote('启用失败：' + str(e)[:140])}",
                                     status_code=303)
     else:
-        ai_engine.unregister_dynamic(row.name)
+        _provider_drop(row)
     log_message(db, "AI 引擎", f"平台内引擎「{row.display or row.name}」已{'启用' if row.enabled else '停用'}。", me)
     db.commit()
     return RedirectResponse(url=f"/admin/ai-radar?ok={url_quote((row.display or row.name) + ('已启用' if row.enabled else '已停用，从主备池摘掉'))}",
@@ -7106,7 +7266,7 @@ async def ai_provider_delete(pid: int, request: Request, db: Session = Depends(g
     if not row:
         return RedirectResponse(url="/admin/ai-radar?err=引擎不存在", status_code=303)
     name, display = row.name, row.display or row.name
-    ai_engine.unregister_dynamic(name)
+    _provider_drop(row)
     db.query(Agent).filter(Agent.provider == name).update({Agent.provider: None}, synchronize_session=False)
     db.delete(row)
     log_message(db, "AI 引擎", f"删除平台内引擎「{display}」（绑过它的岗位已置为未绑定）。", me)

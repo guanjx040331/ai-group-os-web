@@ -245,6 +245,17 @@ def register_dynamic(name: str, spec_dict: dict, key: str = "") -> dict:
     return SPECS[name]
 
 
+def bind_key(name: str, key: str) -> None:
+    """v3.51：只给某家绑运行时密钥，不动它的地址和模型 —— 内置引擎也能用这招在平台内填 Key。"""
+    name = (name or "").strip().lower()
+    if name not in SPECS:
+        raise AIError(f"没有这个引擎：{name}")
+    key = (key or "").strip()
+    if not key:
+        raise AIError("密钥不能为空")
+    RUNTIME_KEYS[name] = key
+
+
 def unregister_dynamic(name: str) -> None:
     name = (name or "").strip().lower()
     if name in DYNAMIC_ENGINES:
@@ -337,14 +348,17 @@ def status_of(name: str) -> dict:
     except AIError as e:                  # 自建槽位没填地址/模型时，页面要照常能打开
         model, base = "-", f"（{e}）"
     dyn = bool(s.get("dynamic"))
+    rt = bool(RUNTIME_KEYS.get(name))          # v3.51：内置引擎也可能在平台内填了 Key
+    env_filled = bool(s.get("key_env") and (os.getenv(s.get("key_env")) or "").strip())
     return {
         "name": name,
         "display": s["display"],
         "configured": bool(key) and base.startswith("http"),
-        "key_env": ("平台内登记" if dyn else s.get("key_env", "")),
-        "key_hint": (f"已登记（{len(key)} 字符，加密存库）" if dyn and key else
+        "key_env": ("平台内登记" if dyn else ("平台内填写（环境变量为空时才生效）" if rt else s.get("key_env", ""))),
+        "key_hint": (f"已登记（{len(key)} 字符，加密存库）" if (dyn or rt) and key else
                      ("平台内未登记密钥" if dyn else
                       (f"已配置（{len(key)} 字符）" if key else "未配置"))),
+        "rt_key": rt, "env_key": env_filled,
         "model": model,
         "base": base,
         "strengths": s["strengths"],
